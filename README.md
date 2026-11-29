@@ -1,1 +1,250 @@
-# Botgo
+# BotGo — bot de WhatsApp en un solo archivo (Go)
+
+Bot de WhatsApp con [whatsmeow](https://github.com/tulir/whatsmeow). Todo el bot vive en
+`main.go`: vinculación por **código de 8 dígitos** y comandos con `switch`.
+
+## Requisitos
+
+- Go 1.26 o superior (`go version`)
+- No hace falta gcc: la sesión usa SQLite puro en Go (`modernc.org/sqlite`)
+- Funciona en Windows, Linux, macOS y **Termux (Android)**
+
+## Instalar y ejecutar
+
+```bash
+go mod tidy
+PHONE=5215512345678 go run .
+```
+
+Al arrancar sin sesión, el bot **pregunta el número por consola** (con código de país, solo dígitos,
+sin `+`, sin espacios, sin `0` inicial). También puedes pasarlo con `PHONE=5215512345678 go run .`
+para no escribirlo.
+
+Después aparece el **código de vinculación** (formato `ABCD-1234`, 8 caracteres).
+En el teléfono: **WhatsApp → Ajustes → Dispositivos vinculados → Vincular un dispositivo →
+Vincular con número de teléfono** y escribe el código. Caduca en ~160 s.
+
+La sesión se guarda en la carpeta **`sessions/`** (archivo `sessions/botgo.db`); en los siguientes
+arranques ya no pregunta nada: reconecta solo desde ahí. Si quieres desvincular, borra la carpeta
+`sessions/`.
+
+## Termux (Android)
+
+Compatible de fábrica: no usa cgo ni compiladores del sistema, así que compila y corre en Termux
+sin gcc. Comandos de instalación completos, de cero:
+
+```bash
+pkg update -y && pkg upgrade -y
+pkg install -y golang git
+
+git clone https://github.com/autoaicode/Botgo.git
+cd Botgo
+
+go build -ldflags "-s -w" -o botgo .
+./botgo
+```
+
+Comprueba la versión de Go antes de compilar (`go version`): debe ser **1.26 o superior**. Si es
+más vieja, actualiza Termux con `pkg upgrade`.
+
+Al ejecutarlo pregunta el número en consola y muestra el código de 8 dígitos, igual que en PC.
+La sesión queda en `sessions/botgo.db` y en los siguientes arranques reconecta sola:
+
+```bash
+./botgo
+```
+
+### Dejarlo encendido en segundo plano
+
+Android duerme las apps para ahorrar batería, así que usa wake-lock y un proceso desacoplado:
+
+```bash
+termux-wake-lock
+nohup ./botgo > botgo.log 2>&1 &
+tail -f botgo.log          # ver la salida; Ctrl+C no detiene el bot
+```
+
+Para detenerlo: `pkill -x botgo` (`pkill -f` también funciona, pero puede cerrar la propia terminal).
+Alternativa con tmux:
+
+```bash
+pkg install -y tmux
+tmux new -s bot
+./botgo                    # Ctrl+B luego D para salir sin cerrarlo
+tmux attach -t bot                # volver a entrar
+```
+
+También desactiva la optimización de batería para Termux en los ajustes de Android.
+
+### Descargas en Termux (yt-dlp)
+
+`.play`, `.video` y `.tiktok` llaman a `yt-dlp`, así que hay que instalarlo una vez (`.kwai` y
+`.pinterest` no lo necesitan: leen la página y bajan el archivo directo):
+
+```bash
+pkg install -y python python-pip ffmpeg
+pip install -U "yt-dlp[default]"
+pkg install -y deno          # necesario para YouTube (retos JS); si no existe: pkg install -y nodejs
+```
+
+Comprobar que quedó bien:
+
+```bash
+yt-dlp --version
+ffmpeg -version
+```
+
+Si usas `node` en lugar de Deno, añade `--js-runtimes node` a la llamada o instala Deno (viene
+habilitado por defecto). Mantén yt-dlp al día con `pip install -U "yt-dlp[default]"`: YouTube y
+TikTok cambian seguido. Para contenido privado de Facebook, exporta un `cookies.txt` y define
+`YTDLP_COOKIES=/ruta/al/cookies.txt`.
+
+### Actualizar en Termux
+
+Desde WhatsApp con `.update` (hace `git pull`, recompila y se reinicia solo) o a mano:
+
+```bash
+cd Botgo && git pull --ff-only && go build -ldflags "-s -w" -o botgo . && pkill -x botgo && nohup ./botgo > botgo.log 2>&1 &
+```
+
+Notas de Termux:
+
+- Recomendado un dispositivo de **64 bits (arm64)**: compila sin cgo. En 32 bits el enlazador de
+  Go exige cgo, así que instala también `pkg install -y clang`.
+- Compilar `modernc.org/sqlite` en el teléfono tarda y consume RAM. Si el build se cae por memoria:
+  `go build -p 1 -ldflags "-s -w" -o botgo .`.
+- El binario `botgo` y la carpeta `sessions/` deben quedarse en la misma carpeta donde ejecutas el
+  bot (`.update` compila y se reinicia ahí mismo).
+
+## Comandos
+
+Cada respuesta muestra el indicador **“escribiendo…”** y espera un retraso aleatorio de **2 a 5
+segundos** antes de enviarse (el primer mensaje de cada respuesta; los avisos de progreso de
+`.update` salen sin esperar), para que el bot no conteste instantáneo como un robot de spam.
+Se ajusta en `minReplyDelay` / `maxReplyDelay`.
+
+Prefijos aceptados por defecto: `.` `!` `/` `#` (cambiable con `PREFIX`).
+
+### General
+
+| Comando | Qué hace |
+|---------|----------|
+| `.menu [página]` | Menú paginado por categorías |
+| `.help <comando>` | Descripción, uso, alias y permisos |
+| `.ping` | Latencia de envío, uptime, versión y estado |
+| `.update` | `git pull --ff-only`, recompila y reinicia (solo dueño si hay `OWNER_NUMBER`) |
+
+### Multimedia y utilidades
+
+| Comando | Qué hace |
+|---------|----------|
+| `.sticker` | Imagen → sticker WebP 512×512 (responde a una imagen o mándala con el texto `.sticker`) |
+| `.qr <texto>` | Genera un código QR como imagen |
+| `.clima <ciudad>` | Clima actual vía Open-Meteo (sin API key) |
+| `.encuesta pregunta \| op1 \| op2` | Crea una encuesta nativa de WhatsApp |
+| `.acortar <url>` | Acorta un enlace con is.gd |
+
+Los stickers usan el encoder WebP en Go puro, sin ffmpeg. En videos se usa la miniatura que
+WhatsApp incluye en el mensaje, así que la calidad es baja (no se decodifica video en el teléfono).
+Solo se pueden convertir imágenes que el bot haya recibido desde que está encendido.
+
+### Descargas (`.play`, `.video`, `.tiktok`, `.kwai` y `.pinterest`)
+
+| Comando | Qué hace |
+|---------|----------|
+| `.play <texto o enlace>` | Audio MP3 128 kbps (si escribes texto, busca el primero en YouTube) |
+| `.video <enlace> [360\|480\|720]` | Video MP4, 480p por defecto y 720p como máximo |
+| `.tiktok <enlace> [360\|480\|720]` | Video de TikTok (usa yt-dlp) |
+| `.kwai <enlace>` | Video de Kwai sin marca de agua (scraping del `contentUrl`) |
+| `.pinterest <enlace o texto>` | Pin o tablero como álbum de imágenes; con texto busca en Pinterest |
+
+`.play` y `.video` funcionan con **YouTube, TikTok, Facebook, Instagram y X** (todo lo que soporta
+yt-dlp). La plataforma se detecta por el enlace. **Kwai no está en yt-dlp**, por eso `.kwai` lee la
+página del video y baja el MP4 del `contentUrl` del JSON-LD (acepta `kwai.com/@usuario/video/<id>`,
+`k.kwai.com/...` y enlaces cortos que redirijan ahí). Si el video es privado o de otra región, avisa.
+
+`.pinterest` acepta el enlace de un **pin** (manda el video si es un video pin o la imagen), de un
+**tablero** (`pinterest.com/usuario/tablero/`) o de un **perfil**, y lo envía como **álbum** de hasta
+10 imágenes. Si le pasas texto (por ejemplo `.pinterest gatos`), busca en Pinterest y manda los
+resultados en álbum; si Pinterest bloquea la búsqueda (HTTP 403, típico desde servidores), el bot lo
+dice y sugiere mandar el enlace del pin o tablero.
+
+Los álbumes se arman con un `AlbumMessage` y luego cada imagen/video con su `MessageAssociation`
+(`MEDIA_ALBUM`), que es lo que WhatsApp muestra como un solo grupo de fotos.
+
+Límites pensados para un teléfono: audio de hasta **15 min / 16 MB**, video de hasta **15 min / 50 MB**
+(`maxAudioDur`, `maxVideoDur`, `maxAudioSize`, `maxVideoSize`), 2 descargas simultáneas como máximo y
+corte automático a los 5 minutos. Cada descarga usa una carpeta temporal propia que se borra al
+terminar, y al arrancar se limpian los restos de más de 3 horas.
+
+### IA
+
+| Comando | Qué hace |
+|---------|----------|
+| `.ai <pregunta>` | Respuesta de un modelo OpenAI-compatible (límite diario por usuario) |
+
+Necesita `AI_API_KEY`; sin ella el comando avisa que falta configurarlo. Funciona con cualquier
+API compatible con OpenAI cambiando `AI_BASE_URL` y `AI_MODEL`. El límite por usuario y día es
+`AI_DAILY_LIMIT` y los modelos permitidos se limitan con `AI_MODELS`.
+
+### Grupos (solo administradores, salvo `.warns`)
+
+| Comando | Qué hace |
+|---------|----------|
+| `.on` / `.off` | Activa o desactiva el bot en el grupo |
+| `.antilink on \| off \| kick` | Avisa (o expulsa) a quien mande enlaces |
+| `.welcome on \| off \| texto <mensaje>` | Bienvenida con `{nombre}` y `{grupo}` |
+| `.warn @usuario [motivo]` | Suma un aviso y expulsa al llegar a `WARN_LIMIT` |
+| `.warns` / `.resetwarns @usuario` | Ver o borrar avisos |
+| `.kick @usuario` | Expulsa del grupo |
+| `.mute` / `.unmute @usuario` | El bot ignora (o vuelve a atender) a ese usuario |
+| `.tagall [mensaje]` / `.hidetag [mensaje]` | Menciona a todo el grupo, visible u oculto |
+
+Para expulsar, el bot tiene que ser **administrador** del grupo.
+
+### Notas y extras
+
+| Comando | Qué hace |
+|---------|----------|
+| `.save <nombre> <texto>` | Guarda una nota en el chat |
+| `.nota <nombre>` / `.notas` / `.delnota <nombre>` | Consultar, listar y borrar notas |
+| `.afk [motivo]` | Avisa cuando te mencionen (`.afk off` para quitarlo) |
+| `.setreply hola => ¡Hola!` | Respuesta automática del chat |
+| `.delreply <texto>` / `.replies` | Ver y borrar respuestas automáticas |
+
+Las notas y las respuestas automáticas son por chat (grupo o privado).
+
+## Variables de entorno
+
+| Variable       | Por defecto | Descripción |
+|----------------|-------------|-------------|
+| `PHONE`        | —           | Número para la vinculación (obligatorio la primera vez) |
+| `PREFIX`       | `.!/#`      | Prefijos de comandos |
+| `DB_PATH`      | `sessions/botgo.db` | Archivo de sesión SQLite |
+| `OWNER_NUMBER` | —           | Dueño del bot: restringe `.update` y cuenta como admin |
+| `LOG_LEVEL`    | `ERROR`     | `DEBUG`, `INFO`, `WARN` o `ERROR` |
+| `WARN_LIMIT`   | `3`         | Avisos antes de expulsar |
+| `AI_API_KEY`   | —           | Clave de la IA; sin ella `.ai` queda desactivado |
+| `AI_BASE_URL`  | `https://api.z.ai/api/paas/v4` | Base OpenAI-compatible |
+| `AI_MODEL`     | `glm-4.5-air` | Modelo por defecto |
+| `AI_MODELS`    | `glm-4.5-air,glm-4.6` | Modelos permitidos (allowlist) |
+| `AI_DAILY_LIMIT` | `30`      | Usos de `.ai` por usuario y día |
+| `YTDLP_PATH`   | `yt-dlp`    | Ruta o nombre del binario de yt-dlp |
+| `YTDLP_COOKIES` | —          | Ruta a un `cookies.txt` (Facebook/TikTok privados) |
+
+## Rendimiento
+
+Pensado para crecer con más comandos:
+
+- Cola de mensajes + **8 workers** (`workerCount`): ninguna ráfaga crea goroutines sin control.
+- SQLite en **WAL** con `synchronous=NORMAL`, `busy_timeout` y 16 MB de caché: sin bloqueos y
+  con muchas menos escrituras a disco.
+- Prefijos con lookup directo (array), parseo sin regex ni asignaciones extra.
+- Logs de whatsmeow apagados por defecto (solo errores), menores a nivel `ERROR`.
+- Comandos en un registro con metadatos: agregar uno nuevo es una entrada en `initCommands`.
+- Caché en memoria de configuración de grupos, miembros (30 s) y respuestas automáticas, para no
+  consultar SQLite en cada mensaje.
+- Caché acotada de imágenes/videos recientes (300) para poder convertir en sticker el mensaje citado.
+- Dependencias nuevas en Go puro (`gowebp`, `skip2/go-qrcode`, `golang.org/x/image`): sin cgo, así
+  que Termux sigue compilando igual (ffmpeg solo lo usa yt-dlp al descargar).
+- Descargas limitadas a 2 en paralelo, con timeout y carpeta temporal por descarga.

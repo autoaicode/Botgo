@@ -1,0 +1,12 @@
+# Binario compilado
+/botgo
+/botgo.exe
+/botgo.new
+
+# Sesión de WhatsApp (credenciales)
+/sessions/
+/botgo.db
+/botgo.db-*
+*.db
+*.db-shm
+*.db-wal
