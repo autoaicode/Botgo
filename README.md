@@ -156,7 +156,7 @@ Solo se pueden convertir imágenes que el bot haya recibido desde que está ence
 | `.video <enlace> [360\|480\|720]` | Video MP4, 480p por defecto y 720p como máximo |
 | `.tiktok <enlace> [360\|480\|720]` | Video de TikTok (usa yt-dlp) |
 | `.kwai <enlace>` | Video de Kwai sin marca de agua (scraping del `contentUrl`) |
-| `.pinterest <enlace o texto>` | Pin o tablero como álbum de imágenes; con texto busca en Pinterest |
+| `.pinterest <enlace o texto>` | Pin o tablero como álbum; con texto busca (API y respaldo `r.jina.ai`) |
 
 `.play` y `.video` funcionan con **YouTube, TikTok, Facebook, Instagram y X** (todo lo que soporta
 yt-dlp). La plataforma se detecta por el enlace. **Kwai no está en yt-dlp**, por eso `.kwai` lee la
@@ -165,9 +165,15 @@ página del video y baja el MP4 del `contentUrl` del JSON-LD (acepta `kwai.com/@
 
 `.pinterest` acepta el enlace de un **pin** (manda el video si es un video pin o la imagen), de un
 **tablero** (`pinterest.com/usuario/tablero/`) o de un **perfil**, y lo envía como **álbum** de hasta
-10 imágenes. Si le pasas texto (por ejemplo `.pinterest gatos`), busca en Pinterest y manda los
-resultados en álbum; si Pinterest bloquea la búsqueda (HTTP 403, típico desde servidores), el bot lo
-dice y sugiere mandar el enlace del pin o tablero.
+10 imágenes. Si le pasas texto (por ejemplo `.pinterest gatos`), busca y manda los resultados en
+álbum con dos rutas en cascada:
+
+1. El buscador interno de Pinterest (`BaseSearchResource`).
+2. Si responde **403** (típico desde servidores), renderiza la misma página de búsqueda con
+   `https://r.jina.ai/` y saca las imágenes de `i.pinimg.com` (se piden en tamaño `originals`).
+
+Si ambas fallan, avisa y sugiere mandar el enlace del pin o del tablero. El respaldo usa un servicio
+externo de render (`r.jina.ai`), así que la búsqueda por texto depende de que esté disponible.
 
 Los álbumes se arman con un `AlbumMessage` y luego cada imagen/video con su `MessageAssociation`
 (`MEDIA_ALBUM`), que es lo que WhatsApp muestra como un solo grupo de fotos.

@@ -1484,6 +1484,7 @@ var (
 	errTooBig  = errors.New("archivo demasiado grande")
 	pinImageRe = regexp.MustCompile(`https://i\.pinimg\.com/(?:originals|\d+x)/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{32})\.(jpg|jpeg|png|webp|gif)"`)
 	pinVideoRe = regexp.MustCompile(`https://v1\.pinimg\.com/videos/[^"\\\s]+?\.mp4`)
+	pinAnyRe   = regexp.MustCompile(`https://i\.pinimg\.com/(?:originals|\d+x)/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{32})\.(jpg|jpeg|png|webp|gif)`)
 	kwaiMp4Re  = regexp.MustCompile(`https://[^"\\\s]+?\.mp4[^"\\\s]*`)
 
 	htmlReplacer = strings.NewReplacer("&amp;", "&", "&quot;", "\"", "&#39;", "'", "&lt;", "<", "&gt;", ">")
@@ -1930,22 +1931,66 @@ type pinterestSearchResult struct {
 	} `json:"resource_response"`
 }
 
-// pinterestSearch usa el buscador interno de Pinterest. Si Pinterest bloquea la
-// petición (403), avisa y sugiere mandar un enlace directo.
+// pinterestSearch busca imágenes en Pinterest con dos rutas: primero el buscador
+// interno y, si responde 403 o nada, el render de la misma página vía r.jina.ai.
 func (c *msgCtx) pinterestSearch(q string) {
 	c.reply("🔎 Buscando en Pinterest: *" + clampText(q, 120) + "*")
 
+	urls, apiErr := pinterestSearchAPI(q)
+	if len(urls) == 0 {
+		urls, _ = pinterestSearchJina(q)
+	}
+	if len(urls) == 0 {
+		if apiErr != nil {
+			c.reply("⚠️ Pinterest bloqueó la búsqueda directa y el respaldo no devolvió resultados.\nMándame el enlace de un pin o de un tablero.")
+		} else {
+			c.reply("🔍 No encontré resultados para *" + clampText(q, 120) + "*.")
+		}
+		return
+	}
+
+	select {
+	case downloadSem <- struct{}{}:
+		defer func() { <-downloadSem }()
+	case <-time.After(20 * time.Second):
+		c.reply("⏳ Hay descargas en curso, espera un momento e intenta de nuevo.")
+		return
+	}
+
+	var items []mediaItem
+	for _, u := range urls {
+		data, err := fetchBytes(pinterestOrig(u), maxAudioSize)
+		if err != nil {
+			if data, err = fetchBytes(u, maxAudioSize); err != nil {
+				continue
+			}
+		}
+		items = append(items, mediaItem{data: data})
+		if len(items) >= 10 {
+			break
+		}
+	}
+
+	if len(items) == 0 {
+		c.reply("❌ Pinterest devolvió resultados pero no pude descargarlos. Intenta de nuevo.")
+		return
+	}
+	if err := c.sendMediaItems(items, "🔎 Resultados de: "+clampText(q, 120)); err != nil {
+		c.reply("❌ No pude enviar los archivos: " + err.Error())
+	}
+}
+
+// pinterestSearchAPI usa el buscador interno de Pinterest (puede dar 403).
+func pinterestSearchAPI(q string) ([]string, error) {
 	jar, err := cookiejar.New(nil)
 	if err != nil {
-		c.reply("❌ No pude iniciar la búsqueda: " + err.Error())
-		return
+		return nil, err
 	}
 	cl := &http.Client{Timeout: 30 * time.Second, Jar: jar}
 
 	home, err := http.NewRequest(http.MethodGet, "https://www.pinterest.com/", nil)
 	if err != nil {
-		c.reply("❌ No pude iniciar la búsqueda: " + err.Error())
-		return
+		return nil, err
 	}
 	home.Header.Set("User-Agent", browserUA)
 	if resp, err := cl.Do(home); err == nil {
@@ -1971,8 +2016,7 @@ func (c *msgCtx) pinterestSearch(q string) {
 
 	req, err := http.NewRequest(http.MethodGet, api, nil)
 	if err != nil {
-		c.reply("❌ No pude iniciar la búsqueda: " + err.Error())
-		return
+		return nil, err
 	}
 	req.Header.Set("User-Agent", browserUA)
 	req.Header.Set("Accept", "application/json")
@@ -1985,60 +2029,55 @@ func (c *msgCtx) pinterestSearch(q string) {
 
 	resp, err := cl.Do(req)
 	if err != nil {
-		c.reply("❌ No pude buscar en Pinterest: " + err.Error())
-		return
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		c.reply(fmt.Sprintf("⚠️ Pinterest bloqueó la búsqueda (HTTP %d).\nMándame el enlace de un pin o de un tablero.", resp.StatusCode))
-		return
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
 	var out pinterestSearchResult
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil {
-		c.reply("❌ No pude leer la respuesta de Pinterest: " + err.Error())
-		return
+		return nil, err
 	}
 
-	select {
-	case downloadSem <- struct{}{}:
-		defer func() { <-downloadSem }()
-	case <-time.After(20 * time.Second):
-		c.reply("⏳ Hay descargas en curso, espera un momento e intenta de nuevo.")
-		return
-	}
-
-	var items []mediaItem
+	var urls []string
 	for _, r := range out.ResourceResponse.Data.Results {
-		u := ""
 		for _, size := range []string{"orig", "736x", "564x", "474x", "236x"} {
 			if img, ok := r.Images[size]; ok && img.URL != "" {
-				u = img.URL
+				urls = append(urls, img.URL)
 				break
 			}
 		}
-		if u == "" {
-			continue
-		}
-		data, err := fetchBytes(pinterestOrig(u), maxAudioSize)
-		if err != nil {
-			if data, err = fetchBytes(u, maxAudioSize); err != nil {
-				continue
-			}
-		}
-		items = append(items, mediaItem{data: data})
-		if len(items) >= 10 {
+		if len(urls) >= 10 {
 			break
 		}
 	}
+	return urls, nil
+}
 
-	if len(items) == 0 {
-		c.reply("🔍 No encontré resultados para *" + clampText(q, 120) + "*.")
-		return
+// pinterestSearchJina renderiza la página de búsqueda con r.jina.ai (evita el 403
+// del buscador interno) y saca las miniaturas de i.pinimg.com.
+func pinterestSearchJina(q string) ([]string, error) {
+	target := "https://www.pinterest.com/search/pins/?q=" + url.QueryEscape(q)
+	page, err := fetchBytes("https://r.jina.ai/"+target, 8<<20)
+	if err != nil {
+		return nil, err
 	}
-	if err := c.sendMediaItems(items, "🔎 Resultados de: "+clampText(q, 120)); err != nil {
-		c.reply("❌ No pude enviar los archivos: " + err.Error())
+	seen := make(map[string]bool)
+	var urls []string
+	for _, m := range pinAnyRe.FindAllStringSubmatch(string(page), -1) {
+		hash := m[4]
+		if seen[hash] {
+			continue
+		}
+		seen[hash] = true
+		urls = append(urls, fmt.Sprintf("https://i.pinimg.com/originals/%s/%s/%s/%s.%s", m[1], m[2], m[3], hash, m[5]))
+		if len(urls) >= 10 {
+			break
+		}
 	}
+	return urls, nil
 }
 
 // downloadArgs arma la invocación de yt-dlp. Es pura para poder probarla.
