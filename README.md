@@ -64,12 +64,9 @@ Notas para hostings gratis:
 - Consumo aproximado: **80–150 MB de RAM**. Con 256 MB puede quedarse corto al subir videos;
   512 MB va bien.
 
-Para publicar una versión nueva y que aparezcan los binarios: cambia `botVersion`, haz commit y
-sube un tag; GitHub Actions compila Linux amd64/arm64/armv7 y Windows y los adjunta a la release.
-
-```bash
-git tag v1.5.0 && git push origin v1.5.0
-```
+Para publicar una versión nueva y que aparezcan los binarios basta con cambiar `botVersion`, hacer
+commit y subir a `main`: GitHub Actions compila Linux amd64/arm64/armv7 y Windows y actualiza la
+release `v<versión>` con los binarios (también se puede forzar subiendo un tag `v1.5.0`).
 
 ## Termux (Android)
 

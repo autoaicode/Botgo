@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -45,9 +46,17 @@ jobs:
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
+      # La versión sale de main.go, así la release se llama v1.5.0 y .update
+      # puede compararla sin que haga falta crear tags a mano.
+      - id: ver
+        run: |
+          tag=$(sed -n 's/.*botVersion = "\([^"]*\)".*/v\1/p' main.go | head -n1)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -55,5 +64,8 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || steps.ver.outputs.tag }}
+          name: BotGo ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || steps.ver.outputs.tag }}
+          make_latest: true
           files: dist/*
           generate_release_notes: true
