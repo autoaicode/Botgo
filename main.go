@@ -66,7 +66,8 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.4.0"
+	botVersion = "1.5.0"
+	githubRepo = "autoaicode/Botgo"
 
 	// Rendimiento: mensajes procesados en paralelo y tamaño de la cola.
 	workerCount = 8
@@ -1076,9 +1077,17 @@ func (c *msgCtx) cmdUpdate() {
 
 	c.reply("🔄 Buscando la versión más reciente...")
 
+	// En un hosting gratis no hay Go ni suelen dejar instalar nada. Si no se
+	// puede compilar, se baja el binario ya hecho de la última release.
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		c.updateFromRelease()
+		return
+	}
+
 	before, err := runCmd(root, "git", "rev-parse", "HEAD")
 	if err != nil {
-		c.reply("⚠️ Este bot no está en un repositorio Git, así que no puedo actualizarlo solo.")
+		c.updateFromRelease()
 		return
 	}
 
@@ -1091,12 +1100,6 @@ func (c *msgCtx) cmdUpdate() {
 	after, _ := runCmd(root, "git", "rev-parse", "HEAD")
 	if strings.TrimSpace(before) == strings.TrimSpace(after) {
 		c.reply(fmt.Sprintf("✅ Ya estás en la versión más reciente (v%s, %s).", botVersion, shortHash(after)))
-		return
-	}
-
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		c.reply("📥 Código actualizado, pero no encontré Go instalado para recompilar.\nCompila y reinicia el bot manualmente.")
 		return
 	}
 
@@ -1124,6 +1127,129 @@ func (c *msgCtx) cmdUpdate() {
 
 	if err := restartSelf(restartPath); err != nil {
 		c.reply("⚠️ No pude reiniciar solo: " + err.Error() + "\nReinicia el bot a mano.")
+		return
+	}
+	os.Exit(0)
+}
+
+// ghRelease es lo mínimo que necesitamos de la API de GitHub.
+type ghRelease struct {
+	TagName string `json:"tag_name"`
+	Assets  []struct {
+		Name string `json:"name"`
+		URL  string `json:"browser_download_url"`
+	} `json:"assets"`
+}
+
+// releaseAssetName es el nombre del binario que publica el workflow para este
+// sistema (por ejemplo botgo-linux-amd64).
+func releaseAssetName() string {
+	arch := runtime.GOARCH
+	if runtime.GOOS == "linux" && arch == "arm" {
+		arch = "armv7"
+	}
+	name := "botgo-" + runtime.GOOS + "-" + arch
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	return name
+}
+
+// updateFromRelease se usa cuando no hay Go (hostings gratuitos): descarga el
+// binario ya compilado de la última release y se reinicia con él. No necesita
+// git, ni Go, ni instalar dependencias.
+func (c *msgCtx) updateFromRelease() {
+	exe, err := os.Executable()
+	if err != nil {
+		c.reply("❌ No pude localizar el ejecutable: " + err.Error())
+		return
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+
+	var rel ghRelease
+	if err := httpGetJSON("https://api.github.com/repos/"+githubRepo+"/releases/latest", &rel); err != nil {
+		c.reply("❌ No pude consultar GitHub: " + err.Error())
+		return
+	}
+	tag := strings.TrimSpace(rel.TagName)
+	if tag == "" {
+		c.reply("⚠️ Todavía no hay ninguna versión publicada en GitHub.")
+		return
+	}
+	if strings.TrimPrefix(tag, "v") == botVersion {
+		c.reply(fmt.Sprintf("✅ Ya estás en la versión más reciente (v%s).", botVersion))
+		return
+	}
+
+	want := releaseAssetName()
+	assetURL := ""
+	for _, a := range rel.Assets {
+		if a.Name == want {
+			assetURL = a.URL
+			break
+		}
+	}
+	if assetURL == "" {
+		c.reply(fmt.Sprintf("⚠️ La versión %s no tiene binario para *%s/%s*.\nCompílalo con Go o usa otro servidor.", tag, runtime.GOOS, runtime.GOARCH))
+		return
+	}
+
+	c.reply("📥 Descargando " + tag + " (" + want + ")...")
+
+	req, err := http.NewRequest(http.MethodGet, assetURL, nil)
+	if err != nil {
+		c.reply("❌ " + err.Error())
+		return
+	}
+	req.Header.Set("User-Agent", botName+"/"+botVersion)
+
+	resp, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
+	if err != nil {
+		c.reply("❌ No pude descargar el binario: " + err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		c.reply(fmt.Sprintf("❌ GitHub respondió HTTP %d al descargar el binario.", resp.StatusCode))
+		return
+	}
+
+	tmp := exe + ".new"
+	f, err := os.Create(tmp)
+	if err != nil {
+		c.reply("❌ No pude escribir junto al ejecutable: " + err.Error())
+		return
+	}
+	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, 200<<20))
+	closeErr := f.Close()
+	if copyErr == nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil || n == 0 {
+		_ = os.Remove(tmp)
+		if copyErr == nil {
+			copyErr = errors.New("la descarga quedó vacía")
+		}
+		c.reply("❌ Error al guardar el binario: " + copyErr.Error())
+		return
+	}
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		_ = os.Remove(tmp)
+		c.reply("❌ No pude dar permisos al binario: " + err.Error())
+		return
+	}
+	if err := os.Rename(tmp, exe); err != nil {
+		_ = os.Remove(tmp)
+		c.reply("❌ No pude reemplazar el ejecutable: " + err.Error())
+		return
+	}
+
+	c.reply(fmt.Sprintf("✅ Actualizado a %s.\n\n♻️ Reiniciando el bot...", tag))
+	time.Sleep(500 * time.Millisecond)
+	if err := restartSelf(exe); err != nil {
+		c.reply("⚠️ No pude reiniciar solo: " + err.Error())
 		return
 	}
 	os.Exit(0)
@@ -1327,9 +1453,18 @@ func (c *msgCtx) downloadMedia(video bool) {
 		return
 	}
 
+	// TikTok se puede bajar en Go puro, así que en un hosting sin yt-dlp
+	// igual funciona. Kwai y Pinterest tampoco lo necesitan.
+	if platform == "TikTok" && video {
+		if _, err := exec.LookPath(ytdlpPath); err != nil {
+			c.tiktokDirectDownload(target)
+			return
+		}
+	}
+
 	bin, err := exec.LookPath(ytdlpPath)
 	if err != nil {
-		c.reply("❌ Falta *yt-dlp*.\n\nEn Termux:\n```\npkg install python ffmpeg\npip install -U \"yt-dlp[default]\"\n```\nOpcional para YouTube: `pkg install deno`")
+		c.reply("❌ Falta *yt-dlp* para descargar de " + platform + ".\n\n*TikTok*, *Kwai* y *Pinterest* funcionan sin instalarlo. Para `.play` y `.video` de YouTube/Facebook necesitas yt-dlp en el servidor; si tu hosting no deja instalarlo, sube el binario `yt-dlp_linux` y define `YTDLP_PATH=./yt-dlp` (ver README).")
 		return
 	}
 
@@ -1480,12 +1615,14 @@ func (c *msgCtx) sendVideoFile(data []byte, info dlInfo) error {
 const browserUA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
 var (
-	mediaHTTP  = &http.Client{Timeout: 90 * time.Second}
-	errTooBig  = errors.New("archivo demasiado grande")
-	pinImageRe = regexp.MustCompile(`https://i\.pinimg\.com/(?:originals|\d+x)/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{32})\.(jpg|jpeg|png|webp|gif)"`)
-	pinVideoRe = regexp.MustCompile(`https://v1\.pinimg\.com/videos/[^"\\\s]+?\.mp4`)
-	pinAnyRe   = regexp.MustCompile(`https://i\.pinimg\.com/(?:originals|\d+x)/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{32})\.(jpg|jpeg|png|webp|gif)`)
-	kwaiMp4Re  = regexp.MustCompile(`https://[^"\\\s]+?\.mp4[^"\\\s]*`)
+	mediaHTTP    = &http.Client{Timeout: 90 * time.Second}
+	errTooBig    = errors.New("archivo demasiado grande")
+	pinImageRe   = regexp.MustCompile(`https://i\.pinimg\.com/(?:originals|\d+x)/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{32})\.(jpg|jpeg|png|webp|gif)"`)
+	pinVideoRe   = regexp.MustCompile(`https://v1\.pinimg\.com/videos/[^"\\\s]+?\.mp4`)
+	pinAnyRe     = regexp.MustCompile(`https://i\.pinimg\.com/(?:originals|\d+x)/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{32})\.(jpg|jpeg|png|webp|gif)`)
+	kwaiMp4Re    = regexp.MustCompile(`https://[^"\\\s]+?\.mp4[^"\\\s]*`)
+	tiktokPlayRe = regexp.MustCompile(`"playAddr":"([^"]+)"`)
+	tiktokDescRe = regexp.MustCompile(`"desc":"((?:[^"\\]|\\.)*)"`)
 
 	htmlReplacer = strings.NewReplacer("&amp;", "&", "&quot;", "\"", "&#39;", "'", "&lt;", "<", "&gt;", ">")
 )
@@ -1775,6 +1912,126 @@ func (c *msgCtx) cmdKwai() {
 	}
 
 	if err := c.sendMediaItems([]mediaItem{{data: data, video: true, mime: "video/mp4"}}, clampText(pageTitle(string(page)), 200)); err != nil {
+		c.reply("❌ No pude enviar el video: " + err.Error())
+	}
+}
+
+// tiktokVideoURL saca el playAddr del JSON que TikTok incrusta en la página.
+func tiktokVideoURL(page string) string {
+	m := tiktokPlayRe.FindStringSubmatch(page)
+	if len(m) != 2 {
+		return ""
+	}
+	u := decodeJSString(m[1])
+	if strings.HasPrefix(u, "http") {
+		return u
+	}
+	return ""
+}
+
+// tiktokCaption saca la descripción del video (el <title> es genérico).
+func tiktokCaption(page string) string {
+	m := tiktokDescRe.FindStringSubmatch(page)
+	if len(m) != 2 {
+		return ""
+	}
+	s := decodeJSString(m[1])
+	if unq, err := strconv.Unquote(`"` + s + `"`); err == nil {
+		s = unq
+	}
+	return strings.TrimSpace(s)
+}
+
+// decodeJSString deshace los escapes que TikTok mete en el JSON embebido.
+func decodeJSString(s string) string {
+	return strings.NewReplacer(
+		`\u002F`, "/", `\u002f`, "/",
+		`\u0026`, "&", `\u003D`, "=", `\u003F`, "?",
+		`\/`, "/", "&amp;", "&",
+	).Replace(s)
+}
+
+// tiktokDirect baja el video sin yt-dlp: pide la página con cookies (TikTok
+// firma el CDN contra la sesión) y luego el MP4 con Referer.
+func tiktokDirect(link string) ([]byte, string, error) {
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return nil, "", err
+	}
+	cl := &http.Client{Timeout: 2 * time.Minute, Jar: jar}
+
+	req, err := http.NewRequest(http.MethodGet, link, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("User-Agent", browserUA)
+	req.Header.Set("Accept-Language", "es-ES,es;q=0.9,en;q=0.8")
+	resp, err := cl.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("la página respondió HTTP %d", resp.StatusCode)
+	}
+	page, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, "", err
+	}
+
+	src := tiktokVideoURL(string(page))
+	if src == "" {
+		return nil, "", errors.New("no encontré el video en la página (privado, eliminado o bloqueado en tu región)")
+	}
+
+	req2, err := http.NewRequest(http.MethodGet, src, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req2.Header.Set("User-Agent", browserUA)
+	req2.Header.Set("Referer", "https://www.tiktok.com/")
+	resp2, err := cl.Do(req2)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK && resp2.StatusCode != http.StatusPartialContent {
+		return nil, "", fmt.Errorf("el CDN respondió HTTP %d", resp2.StatusCode)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp2.Body, maxVideoSize+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if int64(len(data)) > maxVideoSize {
+		return nil, "", errTooBig
+	}
+	if len(data) < 1024 {
+		return nil, "", errors.New("el archivo vino vacío")
+	}
+	return data, tiktokCaption(string(page)), nil
+}
+
+func (c *msgCtx) tiktokDirectDownload(link string) {
+	select {
+	case downloadSem <- struct{}{}:
+		defer func() { <-downloadSem }()
+	case <-time.After(20 * time.Second):
+		c.reply("⏳ Hay descargas en curso, espera un momento e intenta de nuevo.")
+		return
+	}
+
+	c.reply("⬇️ Descargando de *TikTok*...")
+	data, caption, err := tiktokDirect(link)
+	if err != nil {
+		if errors.Is(err, errTooBig) {
+			c.reply("📦 El video supera el límite de *50 MB*.")
+		} else {
+			c.reply("❌ No pude descargar el video: " + err.Error())
+		}
+		return
+	}
+	if err := c.sendMediaItems([]mediaItem{{data: data, video: true, mime: "video/mp4"}}, clampText(caption, 200)); err != nil {
 		c.reply("❌ No pude enviar el video: " + err.Error())
 	}
 }

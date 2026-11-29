@@ -5,7 +5,8 @@ Bot de WhatsApp con [whatsmeow](https://github.com/tulir/whatsmeow). Todo el bot
 
 ## Requisitos
 
-- Go 1.26 o superior (`go version`)
+- Go 1.26 o superior (`go version`) **solo si vas a compilar**. También puedes usar el binario ya
+  compilado de [Releases](https://github.com/autoaicode/Botgo/releases/latest) y no instalar nada.
 - No hace falta gcc: la sesión usa SQLite puro en Go (`modernc.org/sqlite`)
 - Funciona en Windows, Linux, macOS y **Termux (Android)**
 
@@ -27,6 +28,48 @@ Vincular con número de teléfono** y escribe el código. Caduca en ~160 s.
 La sesión se guarda en la carpeta **`sessions/`** (archivo `sessions/botgo.db`); en los siguientes
 arranques ya no pregunta nada: reconecta solo desde ahí. Si quieres desvincular, borra la carpeta
 `sessions/`.
+
+## Hosting gratis (sin instalar dependencias)
+
+Los hostings de bots gratis suelen dar Node.js o Python, pero **no Go, `pip` ni `apt`**, así que
+`go build`, `go mod tidy` y `pip install yt-dlp` fallan. La solución es no compilar ni instalar nada
+en el servidor: se sube el **binario estático** (Go puro, sin cgo, con todo dentro) y se ejecuta.
+
+1. Descarga el binario de tu arquitectura desde
+   [Releases](https://github.com/autoaicode/Botgo/releases/latest):
+   `botgo-linux-amd64` (hosting/VPS x86_64) o `botgo-linux-arm64` (ARM64).
+2. Súbelo a la carpeta del servidor y dale permisos:
+
+   ```bash
+   chmod +x botgo-linux-amd64
+   ./botgo-linux-amd64
+   ```
+
+3. En el panel del hosting pon como comando de inicio `./botgo-linux-amd64` (o renómbralo a
+   `botgo` y usa `./botgo`).
+4. Define `PHONE` y `OWNER_NUMBER` en las variables de entorno del panel. En el primer arranque
+   mira la consola para vincular con el código de 8 dígitos.
+
+Notas para hostings gratis:
+
+- El binario ya incluye whatsmeow y SQLite: **no** necesita `go`, `git`, `gcc`, `python` ni `npm`.
+- La carpeta `sessions/` debe ser **persistente**. Si el hosting borra el disco en cada reinicio,
+  tendrás que vincular el bot otra vez en cada arranque.
+- `.update` detecta que no hay Go y descarga solo el binario de la última release (el ejecutable
+  debe estar en una carpeta con permiso de escritura).
+- `.tiktok`, `.kwai` y `.pinterest` funcionan en **Go puro**, sin instalar nada. `.play` y `.video`
+  de YouTube/Facebook sí usan yt-dlp: sube el binario estático `yt-dlp_linux` (o
+  `yt-dlp_linux_aarch64`) y define `YTDLP_PATH=./yt-dlp`. `.play` además necesita `ffmpeg` para
+  convertir a MP3, así que en muchos hostings gratis solo `.video` funcionará.
+- Consumo aproximado: **80–150 MB de RAM**. Con 256 MB puede quedarse corto al subir videos;
+  512 MB va bien.
+
+Para publicar una versión nueva y que aparezcan los binarios: cambia `botVersion`, haz commit y
+sube un tag; GitHub Actions compila Linux amd64/arm64/armv7 y Windows y los adjunta a la release.
+
+```bash
+git tag v1.5.0 && git push origin v1.5.0
+```
 
 ## Termux (Android)
 
@@ -76,10 +119,10 @@ tmux attach -t bot                # volver a entrar
 
 También desactiva la optimización de batería para Termux en los ajustes de Android.
 
-### Descargas en Termux (yt-dlp)
+### Descargas en Termux (yt-dlp, opcional)
 
-`.play`, `.video` y `.tiktok` llaman a `yt-dlp`, así que hay que instalarlo una vez (`.kwai` y
-`.pinterest` no lo necesitan: leen la página y bajan el archivo directo):
+`.play` y `.video` llaman a `yt-dlp`, así que hay que instalarlo una vez (`.tiktok`, `.kwai` y
+`.pinterest` no lo necesitan: leen la página y bajan el archivo directo en Go puro):
 
 ```bash
 pkg install -y python python-pip ffmpeg
@@ -132,7 +175,7 @@ Prefijos aceptados por defecto: `.` `!` `/` `#` (cambiable con `PREFIX`).
 | `.menu [página]` | Menú paginado por categorías |
 | `.help <comando>` | Descripción, uso, alias y permisos |
 | `.ping` | Latencia de envío, uptime, versión y estado |
-| `.update` | `git pull --ff-only`, recompila y reinicia (solo dueño si hay `OWNER_NUMBER`) |
+| `.update` | Con Go: `git pull` y recompila. Sin Go (hosting): baja el binario de la última release y reinicia (solo dueño si hay `OWNER_NUMBER`) |
 
 ### Multimedia y utilidades
 
@@ -154,14 +197,19 @@ Solo se pueden convertir imágenes que el bot haya recibido desde que está ence
 |---------|----------|
 | `.play <texto o enlace>` | Audio MP3 128 kbps (si escribes texto, busca el primero en YouTube) |
 | `.video <enlace> [360\|480\|720]` | Video MP4, 480p por defecto y 720p como máximo |
-| `.tiktok <enlace> [360\|480\|720]` | Video de TikTok (usa yt-dlp) |
+| `.tiktok <enlace> [360\|480\|720]` | Video de TikTok sin watermark (Go puro; usa yt-dlp si está instalado) |
 | `.kwai <enlace>` | Video de Kwai sin marca de agua (scraping del `contentUrl`) |
 | `.pinterest <enlace o texto>` | Pin o tablero como álbum; con texto busca (API y respaldo `r.jina.ai`) |
 
 `.play` y `.video` funcionan con **YouTube, TikTok, Facebook, Instagram y X** (todo lo que soporta
-yt-dlp). La plataforma se detecta por el enlace. **Kwai no está en yt-dlp**, por eso `.kwai` lee la
-página del video y baja el MP4 del `contentUrl` del JSON-LD (acepta `kwai.com/@usuario/video/<id>`,
-`k.kwai.com/...` y enlaces cortos que redirijan ahí). Si el video es privado o de otra región, avisa.
+yt-dlp). La plataforma se detecta por el enlace. `.tiktok` **no necesita yt-dlp**: lee el `playAddr`
+que TikTok incrusta en la página (con cookies y `Referer`, como el navegador), así que funciona en
+hostings donde no se puede instalar nada. `.video` con un enlace de TikTok también usa esa ruta
+cuando yt-dlp no está.
+
+**Kwai no está en yt-dlp**, por eso `.kwai` lee la página del video y baja el MP4 del `contentUrl`
+del JSON-LD (acepta `kwai.com/@usuario/video/<id>`, `k.kwai.com/...` y enlaces cortos que redirijan
+ahí). Si el video es privado o de otra región, avisa.
 
 `.pinterest` acepta el enlace de un **pin** (manda el video si es un video pin o la imagen), de un
 **tablero** (`pinterest.com/usuario/tablero/`) o de un **perfil**, y lo envía como **álbum** de hasta
