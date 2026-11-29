@@ -113,6 +113,10 @@ var (
 	ytdlpPath    = envOr("YTDLP_PATH", "yt-dlp")
 	ytdlpCookies = strings.TrimSpace(os.Getenv("YTDLP_COOKIES"))
 
+	// Solo hace falta si el repositorio es privado: .update no puede bajar la
+	// release sin autenticarse. En un repo público se deja vacío.
+	githubToken = strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
+
 	// Descargas concurrentes máximas (protege datos y CPU del teléfono).
 	downloadSem = make(chan struct{}, maxDownloads)
 
@@ -1136,9 +1140,23 @@ func (c *msgCtx) cmdUpdate() {
 type ghRelease struct {
 	TagName string `json:"tag_name"`
 	Assets  []struct {
+		ID   int64  `json:"id"`
 		Name string `json:"name"`
-		URL  string `json:"browser_download_url"`
 	} `json:"assets"`
+}
+
+// githubRequest crea una petición a la API de GitHub, con token si lo hay.
+func githubRequest(u string) (*http.Request, error) {
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", botName+"/"+botVersion)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	if githubToken != "" {
+		req.Header.Set("Authorization", "Bearer "+githubToken)
+	}
+	return req, nil
 }
 
 // releaseAssetName es el nombre del binario que publica el workflow para este
@@ -1168,9 +1186,24 @@ func (c *msgCtx) updateFromRelease() {
 		exe = real
 	}
 
-	var rel ghRelease
-	if err := httpGetJSON("https://api.github.com/repos/"+githubRepo+"/releases/latest", &rel); err != nil {
+	req, err := githubRequest("https://api.github.com/repos/" + githubRepo + "/releases/latest")
+	if err != nil {
+		c.reply("❌ " + err.Error())
+		return
+	}
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
 		c.reply("❌ No pude consultar GitHub: " + err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		c.reply(fmt.Sprintf("❌ GitHub respondió HTTP %d. Si el repositorio es privado, define `GITHUB_TOKEN`.", resp.StatusCode))
+		return
+	}
+	var rel ghRelease
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
+		c.reply("❌ No pude leer la respuesta de GitHub: " + err.Error())
 		return
 	}
 	tag := strings.TrimSpace(rel.TagName)
@@ -1187,7 +1220,7 @@ func (c *msgCtx) updateFromRelease() {
 	assetURL := ""
 	for _, a := range rel.Assets {
 		if a.Name == want {
-			assetURL = a.URL
+			assetURL = fmt.Sprintf("https://api.github.com/repos/%s/releases/assets/%d", githubRepo, a.ID)
 			break
 		}
 	}
@@ -1198,14 +1231,14 @@ func (c *msgCtx) updateFromRelease() {
 
 	c.reply("📥 Descargando " + tag + " (" + want + ")...")
 
-	req, err := http.NewRequest(http.MethodGet, assetURL, nil)
+	dlReq, err := githubRequest(assetURL)
 	if err != nil {
 		c.reply("❌ " + err.Error())
 		return
 	}
-	req.Header.Set("User-Agent", botName+"/"+botVersion)
+	dlReq.Header.Set("Accept", "application/octet-stream")
 
-	resp, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
+	resp, err = (&http.Client{Timeout: 10 * time.Minute}).Do(dlReq)
 	if err != nil {
 		c.reply("❌ No pude descargar el binario: " + err.Error())
 		return

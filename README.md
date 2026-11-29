@@ -56,7 +56,8 @@ Notas para hostings gratis:
 - La carpeta `sessions/` debe ser **persistente**. Si el hosting borra el disco en cada reinicio,
   tendrás que vincular el bot otra vez en cada arranque.
 - `.update` detecta que no hay Go y descarga solo el binario de la última release (el ejecutable
-  debe estar en una carpeta con permiso de escritura).
+  debe estar en una carpeta con permiso de escritura). Si el repositorio es privado, define
+  `GITHUB_TOKEN` con un token de solo lectura; si es público no hace falta.
 - `.tiktok`, `.kwai` y `.pinterest` funcionan en **Go puro**, sin instalar nada. `.play` y `.video`
   de YouTube/Facebook sí usan yt-dlp: sube el binario estático `yt-dlp_linux` (o
   `yt-dlp_linux_aarch64`) y define `YTDLP_PATH=./yt-dlp`. `.play` además necesita `ffmpeg` para
@@ -280,6 +281,7 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 | `AI_MODEL`     | `glm-4.5-air` | Modelo por defecto |
 | `AI_MODELS`    | `glm-4.5-air,glm-4.6` | Modelos permitidos (allowlist) |
 | `AI_DAILY_LIMIT` | `30`      | Usos de `.ai` por usuario y día |
+| `GITHUB_TOKEN` | —           | Token de solo lectura para que `.update` baje la release si el repo es privado |
 | `YTDLP_PATH`   | `yt-dlp`    | Ruta o nombre del binario de yt-dlp |
 | `YTDLP_COOKIES` | —          | Ruta a un `cookies.txt` (Facebook/TikTok privados) |
 
