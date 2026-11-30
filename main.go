@@ -25,15 +25,22 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"compress/flate"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/md5"
+	"crypto/sha1"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -75,7 +82,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.8.0"
+	botVersion = "1.9.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -1138,6 +1145,20 @@ func (app *App) initCommands() {
 		desc: "Un consejo al azar", cat: "Diversión", run: (*msgCtx).cmdConsejo})
 	add(&command{name: "aburrido", aliases: []string{}, usage: ".aburrido",
 		desc: "Una actividad para no aburrirte", cat: "Diversión", run: (*msgCtx).cmdAburrido})
+
+	// Portados de los scrapers nuevos (noviembre 2025)
+	add(&command{name: "tebakgambar", aliases: []string{"tebak", "tg"}, usage: ".tebakgambar [nivel|evento] [número]",
+		desc: "Adivina la imagen del juego Tebak Gambar", cat: "Diversión", run: (*msgCtx).cmdTebakGambar})
+	add(&command{name: "jawab", aliases: []string{"respuesta", "revelar"}, usage: ".jawab",
+		desc: "Revela la respuesta del tebak gambar", cat: "Diversión", run: (*msgCtx).cmdJawab})
+	add(&command{name: "lrc", aliases: []string{"letrasync"}, usage: ".lrc <artista> - <canción>",
+		desc: "Envía la letra sincronizada (.lrc) por Musixmatch", cat: "Consultas", run: (*msgCtx).cmdLRC})
+	add(&command{name: "bili", aliases: []string{"bilibili"}, usage: ".bili <búsqueda>",
+		desc: "Busca videos en Bilibili", cat: "Consultas", run: (*msgCtx).cmdBili})
+	add(&command{name: "bilitop", aliases: []string{"bilianime"}, usage: ".bilitop",
+		desc: "Animes en tendencia de Bilibili", cat: "Consultas", run: (*msgCtx).cmdBiliTop})
+	add(&command{name: "komik", aliases: []string{"komikcast"}, usage: ".komik <búsqueda> | .komik ultimos | .komik info <slug>",
+		desc: "Busca cómics en Komikcast", cat: "Consultas", run: (*msgCtx).cmdKomik})
 }
 
 func (app *App) findCommand(name string) *command {
@@ -6095,6 +6116,13 @@ func (c *msgCtx) cmdLetra() {
 		return
 	}
 	artist, title := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+
+	// Musixmatch primero: su catálogo es más amplio y trae la letra completa.
+	if mTitle, mArtist, plain, _, err := mxmFindLyrics(title, artist); err == nil && strings.TrimSpace(plain) != "" {
+		c.reply("🎤 " + firstText(mArtist, artist) + " — " + firstText(mTitle, title) + "\n\n" + clampText(plain, 3800))
+		return
+	}
+
 	if data, err := getMap("https://api.lyrics.ovh/v1/" + url.PathEscape(artist) + "/" + url.PathEscape(title)); err == nil {
 		if lyrics := strings.TrimSpace(jtext(data["lyrics"])); lyrics != "" {
 			c.reply("🎤 " + artist + " — " + title + "\n\n" + clampText(lyrics, 3800))
@@ -7186,4 +7214,1150 @@ func digitsOnly(s string) string {
 func fatal(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "❌ "+format+"\n", args...)
 	os.Exit(1)
+}
+
+// ─────────────────────── Musixmatch (letras y LRC) ───────────────────────
+//
+// Portado de musixmatch.mjs: el token se pide solo con token.get (app_id
+// android-player-v1.0) y se reutiliza hasta que el servidor conteste 401/403.
+
+const (
+	mxmBase = "https://apic-appmobile.musixmatch.com/ws/1.1"
+	mxmUA   = "Musixmatch/8.5.0 (Android 13; Pixel 7)"
+	mxmApp  = "android-player-v1.0"
+)
+
+var (
+	mxmGate struct {
+		sync.Mutex
+		token string
+	}
+	mxmNoise = regexp.MustCompile(`(?i)(^|\s|\()(cover|tribute|karaoke|remix|acoustic|piano|instrumental|reprise|sampler|edit)(\s|\)|$)|(^|-|\()\s*(live|demo)\b`)
+)
+
+func mxmToken() (string, error) {
+	mxmGate.Lock()
+	defer mxmGate.Unlock()
+	if mxmGate.token != "" {
+		return mxmGate.token, nil
+	}
+	// El endpoint del token limita por IP: se reintenta con pausa, como el original.
+	u := mxmBase + "/token.get?app_id=" + mxmApp + "&format=json"
+	var motivo string
+	for intento := 0; intento < 2; intento++ {
+		if intento > 0 {
+			time.Sleep(10 * time.Second)
+		}
+		status, body, _, err := doRequest(http.MethodGet, u, map[string]string{
+			"User-Agent":       mxmUA,
+			"X-Requested-With": "com.musixmatch.android.lyrify",
+		}, nil, 25*time.Second)
+		if err != nil {
+			motivo = err.Error()
+			continue
+		}
+		if status != http.StatusOK {
+			motivo = fmt.Sprintf("HTTP %d", status)
+			continue
+		}
+		var out any
+		if err := json.Unmarshal(body, &out); err != nil {
+			motivo = "respuesta no JSON"
+			continue
+		}
+		root := jm(out)
+		tok := jtext(jm(jm(root["message"])["body"])["user_token"])
+		if tok != "" && strings.Trim(tok, "0") != "" {
+			mxmGate.token = tok
+			return tok, nil
+		}
+		motivo = firstText(jtext(jm(jm(root["message"])["header"])["hint"]), "sin token")
+	}
+	return "", errors.New("Musixmatch no entregó token (" + firstText(motivo, "rate limit") + "); intenta más tarde")
+}
+
+// mxmCall ejecuta un endpoint del API y devuelve message.body.
+func mxmCall(path string, params map[string]string) (map[string]any, error) {
+	for intento := 0; intento < 2; intento++ {
+		tok, err := mxmToken()
+		if err != nil {
+			return nil, err
+		}
+		q := map[string]string{"app_id": mxmApp, "usertoken": tok, "format": "json"}
+		for k, v := range params {
+			q[k] = v
+		}
+		status, body, _, err := doRequest(http.MethodGet, buildURL(mxmBase+"/"+path, q), map[string]string{"User-Agent": mxmUA}, nil, 30*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		if status != http.StatusOK {
+			return nil, fmt.Errorf("Musixmatch: HTTP %d", status)
+		}
+		var out any
+		if err := json.Unmarshal(body, &out); err != nil {
+			return nil, errors.New("Musixmatch no devolvió JSON")
+		}
+		root := jm(out)
+		header := jm(jm(root["message"])["header"])
+		code := numf(header, "status_code")
+		if code == 401 || code == 403 {
+			mxmGate.Lock()
+			mxmGate.token = ""
+			mxmGate.Unlock()
+			continue
+		}
+		if code != 200 {
+			return nil, fmt.Errorf("Musixmatch: %s", firstText(jtext(header["hint"]), jtext(header["status_code"]), "error"))
+		}
+		return jm(jm(root["message"])["body"]), nil
+	}
+	return nil, errors.New("Musixmatch rechazó el token")
+}
+
+// mxmSearch devuelve hasta limit canciones con id, título, artista y álbum.
+func mxmSearch(track, artist string, limit int) ([]map[string]any, error) {
+	if limit < 1 {
+		limit = 10
+	}
+	q := map[string]string{
+		"page":           "1",
+		"page_size":      strconv.Itoa(limit),
+		"f_has_lyrics":   "1",
+		"s_track_rating": "desc",
+		"quorum_factor":  "1",
+	}
+	if track != "" {
+		q["q_track"] = track
+	}
+	if artist != "" {
+		q["q_artist"] = artist
+	}
+	body, err := mxmCall("track.search", q)
+	if err != nil {
+		return nil, err
+	}
+	var out []map[string]any
+	for _, item := range ja(body["track_list"]) {
+		t := jm(jm(item)["track"])
+		title := jtext(t["track_name"])
+		if title == "" {
+			continue
+		}
+		out = append(out, map[string]any{
+			"id":     numf(t, "track_id"),
+			"title":  title,
+			"artist": jtext(t["artist_name"]),
+			"album":  jtext(t["album_name"]),
+			"noise":  mxmNoise.MatchString(title),
+		})
+	}
+	var clean []map[string]any
+	for _, m := range out {
+		if m["noise"] != true {
+			clean = append(clean, m)
+		}
+	}
+	if len(clean) == 0 {
+		clean = out
+	}
+	if len(clean) > limit {
+		clean = clean[:limit]
+	}
+	return clean, nil
+}
+
+// mxmLyricLines convierte el cuerpo de subtítulos (JSON con tiempos) en texto y LRC.
+func mxmLyricLines(raw string) (plain, lrc string) {
+	var arr []any
+	if err := json.Unmarshal([]byte(raw), &arr); err != nil {
+		return strings.TrimSpace(raw), ""
+	}
+	var texto []string
+	var lineas []string
+	for _, it := range arr {
+		m := jm(it)
+		txt := strings.TrimSpace(jtext(m["text"]))
+		if txt == "" {
+			continue
+		}
+		total := numf(jm(m["time"]), "total")
+		if total < 0 {
+			total = 0
+		}
+		min := int(total) / 60
+		seg := int(total) % 60
+		cent := int(math.Round((total - math.Floor(total)) * 100))
+		if cent > 99 {
+			cent = 99
+		}
+		texto = append(texto, txt)
+		lineas = append(lineas, fmt.Sprintf("[%02d:%02d.%02d]%s", min, seg, cent, txt))
+	}
+	return strings.Join(texto, "\n"), strings.Join(lineas, "\n")
+}
+
+// mxmFindLyrics busca una canción y devuelve título, artista, letra plana y LRC.
+func mxmFindLyrics(trackQ, artistQ string) (title, artist, plain, lrc string, err error) {
+	if strings.TrimSpace(trackQ) == "" {
+		return "", "", "", "", errors.New("falta el título")
+	}
+	body, err := mxmCall("macro.subtitles.get", map[string]string{
+		"namespace":       "lyrics_synched",
+		"subtitle_format": "mxm",
+		"q_track":         trackQ,
+		"q_artist":        artistQ,
+	})
+	if err != nil {
+		return "", "", "", "", err
+	}
+	calls := jm(body["macro_calls"])
+	t := jm(jm(jm(jm(calls["matcher.track.get"])["message"])["body"])["track"])
+	if numf(t, "track_id") == 0 {
+		return "", "", "", "", errors.New("canción no encontrada")
+	}
+	title = jtext(t["track_name"])
+	artist = jtext(t["artist_name"])
+	if subs := ja(jm(jm(jm(calls["track.subtitles.get"])["message"])["body"])["subtitle_list"]); len(subs) > 0 {
+		sub := jm(jm(subs[0])["subtitle"])
+		plain, lrc = mxmLyricLines(jtext(sub["subtitle_body"]))
+	}
+	if plain == "" {
+		lyr := jm(jm(jm(jm(calls["track.lyrics.get"])["message"])["body"])["lyrics"])
+		plain = strings.TrimSpace(jtext(lyr["lyrics_body"]))
+	}
+	if plain == "" {
+		return title, artist, "", "", errors.New("Musixmatch no tiene la letra de esa canción")
+	}
+	return title, artist, plain, lrc, nil
+}
+
+func (c *msgCtx) cmdLRC() {
+	raw, ok := c.needArg("lrc")
+	if !ok {
+		return
+	}
+	trackQ, artistQ := raw, ""
+	if parts := strings.SplitN(raw, "-", 2); len(parts) == 2 {
+		artistQ = strings.TrimSpace(parts[0])
+		trackQ = strings.TrimSpace(parts[1])
+	}
+	c.reply("🎼 Buscando la letra sincronizada...")
+	title, artist, _, lrc, err := mxmFindLyrics(trackQ, artistQ)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if lrc == "" {
+		c.reply("🎼 «" + clampText(title, 60) + "» no tiene versión sincronizada; prueba con .letra.")
+		return
+	}
+	name := strings.Map(func(r rune) rune {
+		if strings.ContainsRune(`/\:*?"<>|`, r) {
+			return '-'
+		}
+		return r
+	}, firstText(artist+" - "+title, title)) + ".lrc"
+	if err := c.sendDocumentFile([]byte(lrc), name, "🎼 Letra sincronizada", "application/octet-stream"); err != nil {
+		c.fail(err)
+	}
+}
+
+// ─────────────────────────── Bilibili (API internacional) ───────────────────────────
+
+func biliGET(path string, params map[string]string) (map[string]any, error) {
+	q := map[string]string{"s_locale": "en_US", "platform": "web"}
+	for k, v := range params {
+		q[k] = v
+	}
+	v, err := fetchJSONAny(buildURL("https://api.bilibili.tv/intl/gateway/web/v2"+path, q), map[string]string{
+		"Referer": "https://www.bilibili.tv/",
+		"Accept":  "application/json",
+	})
+	if err != nil {
+		return nil, err
+	}
+	root := jm(v)
+	if code := jtext(root["code"]); code != "" && code != "0" {
+		return nil, fmt.Errorf("Bilibili: %s", firstText(jtext(root["message"]), code))
+	}
+	return jm(root["data"]), nil
+}
+
+func biliCards(data map[string]any) []map[string]any {
+	var cards []map[string]any
+	for _, m := range ja(data["modules"]) {
+		for _, it := range ja(jm(m)["items"]) {
+			cards = append(cards, jm(it))
+		}
+	}
+	for _, it := range ja(data["items"]) {
+		cards = append(cards, jm(it))
+	}
+	for _, it := range ja(data["cards"]) {
+		cards = append(cards, jm(it))
+	}
+	return cards
+}
+
+func biliLink(card map[string]any) string {
+	if aid := jtext(card["aid"]); aid != "" && aid != "0" {
+		return "https://www.bilibili.tv/en/video/" + aid
+	}
+	if sid := jtext(card["season_id"]); sid != "" && sid != "0" {
+		return "https://www.bilibili.tv/en/play/" + sid
+	}
+	return ""
+}
+
+func (c *msgCtx) cmdBili() {
+	q, ok := c.needArg("bili")
+	if !ok {
+		return
+	}
+	data, err := biliGET("/search_v2", map[string]string{"keyword": q, "pn": "1", "ps": "8", "highlight": "0"})
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	cards := biliCards(data)
+	if len(cards) == 0 {
+		c.reply("🎬 No encontré videos de «" + clampText(q, 50) + "» en Bilibili.")
+		return
+	}
+	lines := []string{"🎬 Bilibili: " + clampText(q, 60), ""}
+	for i, card := range cards {
+		if i >= 8 {
+			break
+		}
+		title := strings.TrimSpace(jtext(card["title"]))
+		if title == "" {
+			continue
+		}
+		who := jtext(jm(card["author"])["nickname"])
+		extra := []string{}
+		if d := jtext(card["duration"]); d != "" {
+			extra = append(extra, "⏱ "+d)
+		}
+		if v := jtext(card["view"]); v != "" {
+			extra = append(extra, "👁 "+v)
+		}
+		lines = append(lines, fmt.Sprintf("%d. %s", i+1, clampText(title, 90)))
+		if who != "" || len(extra) > 0 {
+			lines = append(lines, "   "+strings.TrimSpace(strings.Join(append([]string{who}, extra...), "  •  ")))
+		}
+		if link := biliLink(card); link != "" {
+			lines = append(lines, "   "+link)
+		}
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
+}
+
+func (c *msgCtx) cmdBiliTop() {
+	data, err := biliGET("/anime/top_hits", nil)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	cards := biliCards(data)
+	if len(cards) == 0 {
+		c.reply("🎬 Bilibili no devolvió animes en tendencia.")
+		return
+	}
+	lines := []string{"🎬 Animes en tendencia (Bilibili)", ""}
+	for i, card := range cards {
+		if i >= 10 {
+			break
+		}
+		title := strings.TrimSpace(jtext(card["title"]))
+		if title == "" {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("%d. %s", i+1, clampText(title, 80)))
+		if link := biliLink(card); link != "" {
+			lines = append(lines, "   "+link)
+		}
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
+}
+
+// ─────────────────────────── Komikcast (datos Inertia) ───────────────────────────
+
+var komikPageRe = regexp.MustCompile(`(?s)<[^>]+data-page="([^"]+)"[^>]*>`)
+
+func komikProps(path string) (map[string]any, error) {
+	status, body, _, err := doRequest(http.MethodGet, "https://komikcast.info"+path, map[string]string{
+		"Accept": "text/html",
+	}, nil, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("Komikcast: HTTP %d", status)
+	}
+	m := komikPageRe.FindSubmatch(body)
+	if m == nil {
+		return nil, errors.New("Komikcast no devolvió los datos de la página")
+	}
+	var root any
+	if err := json.Unmarshal([]byte(html.UnescapeString(string(m[1]))), &root); err != nil {
+		return nil, errors.New("Komikcast devolvió datos ilegibles")
+	}
+	return jm(jm(root)["props"]), nil
+}
+
+func komikPoster(p string) string {
+	if p == "" || strings.HasPrefix(p, "http") {
+		return p
+	}
+	return "https://komikcast.info" + p
+}
+
+func (c *msgCtx) cmdKomik() {
+	args := strings.Fields(strings.TrimSpace(c.args))
+	mode := "latest"
+	query := ""
+	if len(args) > 0 {
+		switch strings.ToLower(args[0]) {
+		case "ultimos", "latest", "recientes":
+			mode = "latest"
+		case "info", "detalle", "detail":
+			mode = "detail"
+			query = strings.Join(args[1:], " ")
+		default:
+			mode = "search"
+			query = strings.Join(args, " ")
+		}
+	}
+
+	if mode == "detail" {
+		if query == "" {
+			c.reply("Uso: .komik info <slug o enlace>")
+			return
+		}
+		slug := strings.TrimSpace(strings.TrimSuffix(regexp.MustCompile(`(?i)^https?://[^/]+/manga/`).ReplaceAllString(query, ""), "/"))
+		if i := strings.IndexAny(slug, "/?#"); i >= 0 {
+			slug = slug[:i]
+		}
+		props, err := komikProps("/manga/" + slug)
+		if err != nil {
+			c.fail(err)
+			return
+		}
+		m := jm(props["manga"])
+		if jtext(m["title"]) == "" {
+			c.reply("📚 No encontré el cómic «" + clampText(slug, 60) + "».")
+			return
+		}
+		var genres []string
+		for _, g := range ja(m["genres"]) {
+			genres = append(genres, jtext(jm(g)["name"]))
+		}
+		lines := []string{"📚 " + jtext(m["title"])}
+		if alt := strings.TrimSpace(jtext(m["alternative_titles"])); alt != "" {
+			lines = append(lines, "🔤 "+clampText(alt, 100))
+		}
+		meta := []string{}
+		for _, par := range [][2]string{{"type", "🏷"}, {"status", "📌"}, {"author", "✍️"}, {"release_year", "📅"}, {"rating", "⭐"}} {
+			if v := strings.TrimSpace(jtext(m[par[0]])); v != "" {
+				meta = append(meta, par[1]+" "+v)
+			}
+		}
+		if len(meta) > 0 {
+			lines = append(lines, strings.Join(meta, "  •  "))
+		}
+		if len(genres) > 0 {
+			lines = append(lines, "🎭 "+strings.Join(genres, ", "))
+		}
+		if post := komikPoster(jtext(m["poster"])); post != "" {
+			lines = append(lines, post)
+		}
+		if syn := strings.TrimSpace(jtext(m["synopsis"])); syn != "" {
+			lines = append(lines, "", clampText(syn, 900))
+		}
+		chapters := ja(m["chapters"])
+		if len(chapters) > 0 {
+			lines = append(lines, "", "📖 Capítulos recientes:")
+			for i := len(chapters) - 1; i >= 0 && i >= len(chapters)-8; i-- {
+				ch := jm(chapters[i])
+				num := firstText(jtext(ch["chapter_number"]), "?")
+				tit := strings.TrimSpace(jtext(ch["title"]))
+				lines = append(lines, "• "+num+"  "+clampText(tit, 60))
+			}
+		}
+		c.reply(clampText(strings.Join(lines, "\n"), 3500))
+		return
+	}
+
+	path := "/manga?page=1"
+	if mode == "search" {
+		if query == "" {
+			c.reply("Uso: .komik <búsqueda>  |  .komik ultimos  |  .komik info <slug>")
+			return
+		}
+		path = "/manga?search=" + url.QueryEscape(query) + "&page=1"
+	}
+	props, err := komikProps(path)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	list := ja(jm(props["mangas"])["data"])
+	if len(list) == 0 {
+		c.reply("📚 No encontré cómics" + firstText(" de «"+clampText(query, 50)+"»", "") + ".")
+		return
+	}
+	head := "📚 Últimos cómics (Komikcast)"
+	if mode == "search" {
+		head = "📚 Komikcast: " + clampText(query, 60)
+	}
+	lines := []string{head, ""}
+	for i, it := range list {
+		if i >= 10 {
+			break
+		}
+		m := jm(it)
+		title := strings.TrimSpace(jtext(m["title"]))
+		if title == "" {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("%d. %s", i+1, clampText(title, 80)))
+		meta := []string{}
+		for _, par := range [][2]string{{"type", "🏷"}, {"status", "📌"}, {"rating", "⭐"}} {
+			if v := strings.TrimSpace(jtext(m[par[0]])); v != "" {
+				meta = append(meta, par[1]+" "+v)
+			}
+		}
+		if len(meta) > 0 {
+			lines = append(lines, "   "+strings.Join(meta, "  •  "))
+		}
+		lines = append(lines, "   https://komikcast.info/manga/"+jtext(m["slug"]))
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
+}
+
+// ─────────────────── Tebak Gambar (preguntas con imagen) ───────────────────
+//
+// Portado de tebakgambar.mjs: el catálogo se pide con un token diario
+// Base64("com.tebakgambar&2.0.3&AAAA-MM-DD") y cada nivel es un ZIP con un ZIP
+// dentro; el nombre del archivo interno (AES-256-CBC) lleva la respuesta y la
+// imagen va cifrada con ZipCrypto o WinZip AES-256.
+
+const (
+	tgCatalogAPI = "https://apis.tebakgambar.com"
+	tgGameAPI    = "https://api.tebakgambar.com"
+	tgAESKey     = "c670c13c2af975f1f72e19692cd70998"
+	tgAESIV      = "fedcba3450126789"
+)
+
+var tgHeaders = map[string]string{
+	"User-Agent": "Dart/3.5 (dart:io)",
+	"x-os":       "android",
+	"x-app":      "tebakgambar-v2.0.3",
+	"Accept":     "application/json",
+}
+
+type tgQuestion struct {
+	ID       int
+	Level    int
+	Type     string
+	Answer   string
+	Image    []byte
+	ImageURL string
+}
+
+type tgLevel struct {
+	Level int
+	Title string
+	Zip   string
+}
+
+var tgCatalogGate struct {
+	sync.Mutex
+	day    string
+	levels []tgLevel
+}
+
+func tgCatalog() ([]tgLevel, error) {
+	day := time.Now().Format("2006-01-02")
+	tgCatalogGate.Lock()
+	defer tgCatalogGate.Unlock()
+	if tgCatalogGate.day == day && len(tgCatalogGate.levels) > 0 {
+		return tgCatalogGate.levels, nil
+	}
+	token := strings.TrimRight(base64.StdEncoding.EncodeToString([]byte("com.tebakgambar&2.0.3&"+day)), "=")
+	v, err := fetchJSONAny(tgCatalogAPI+"/v4/SoalReguler/get/"+token, tgHeaders)
+	if err != nil {
+		return nil, err
+	}
+	root := jm(v)
+	if code := jtext(root["code"]); code != "200" {
+		return nil, fmt.Errorf("Tebak Gambar: %s", firstText(jtext(root["message"]), code))
+	}
+	var levels []tgLevel
+	for _, it := range ja(root["data"]) {
+		m := jm(it)
+		lv, _ := strconv.Atoi(jtext(m["SoalRegulerID"]))
+		if lv == 0 {
+			continue
+		}
+		levels = append(levels, tgLevel{Level: lv, Title: firstText(jtext(m["Title"]), fmt.Sprintf("Nivel %d", lv)), Zip: jtext(m["ZipLevelURL"])})
+	}
+	if len(levels) == 0 {
+		return nil, errors.New("Tebak Gambar no devolvió niveles")
+	}
+	sort.Slice(levels, func(i, j int) bool { return levels[i].Level < levels[j].Level })
+	tgCatalogGate.day = day
+	tgCatalogGate.levels = levels
+	return levels, nil
+}
+
+func tgLevelQuestions(zipURL string, withImages bool) ([]tgQuestion, error) {
+	status, buf, _, err := doRequest(http.MethodGet, zipURL, tgHeaders, nil, 60*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("Tebak Gambar: HTTP %d al bajar el nivel", status)
+	}
+	entries, err := tgZipEntries(buf)
+	if err != nil {
+		return nil, err
+	}
+	var out []tgQuestion
+	for _, e := range entries {
+		if !strings.HasSuffix(strings.ToLower(e.name), ".zip") {
+			continue
+		}
+		inner, err := tgZipExtract(buf, e, nil)
+		if err != nil {
+			continue
+		}
+		innerEntries, err := tgZipEntries(inner)
+		if err != nil || len(innerEntries) == 0 {
+			continue
+		}
+		ie := innerEntries[0]
+		q, err := tgDecodeName(ie.name)
+		if err != nil {
+			continue
+		}
+		if withImages {
+			pw := tgMD5(strconv.Itoa(q.ID) + tgAESKey)
+			if img, err := tgZipExtract(inner, ie, []byte(pw)); err == nil {
+				q.Image = img
+			}
+		}
+		out = append(out, q)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// tgEventQuestions recorre el endpoint de eventos excluyendo los ids ya vistos.
+func tgEventQuestions(eventID string, max int) ([]tgQuestion, error) {
+	if max <= 0 {
+		max = 30
+	}
+	base := tgGameAPI + "/v1/game/event/" + url.PathEscape(eventID) + "/questions"
+	seen := map[string]bool{}
+	var out []tgQuestion
+	var exclude []string
+	for len(out) < max {
+		u := base
+		if len(exclude) > 0 {
+			u += "/" + strings.Join(exclude, ",")
+		}
+		v, err := fetchJSONAny(u, tgHeaders)
+		if err != nil {
+			return nil, err
+		}
+		list := ja(jm(v)["data"])
+		if len(list) == 0 {
+			break
+		}
+		q := jm(list[0])
+		id := jtext(q["id"])
+		if id == "" || seen[id] {
+			break
+		}
+		seen[id] = true
+		exclude = append(exclude, id)
+		num := 0
+		if img := jtext(q["soal_image_url"]); img != "" {
+			if m := regexp.MustCompile(`/(\d+)\.`).FindStringSubmatch(img); m != nil {
+				num, _ = strconv.Atoi(m[1])
+			}
+		}
+		out = append(out, tgQuestion{
+			ID:       int(numf(q, "id")),
+			Type:     firstText(jtext(q["type"]), "evento"),
+			Answer:   strings.TrimSpace(jtext(q["jawaban"])),
+			ImageURL: jtext(q["soal_image_url"]),
+			Level:    num,
+		})
+	}
+	return out, nil
+}
+
+type tgGame struct {
+	level   int
+	title   string
+	answers []string
+	current int
+}
+
+var tgGames struct {
+	sync.Mutex
+	byChat map[string]*tgGame
+}
+
+func tgSetGame(chat string, g *tgGame) {
+	tgGames.Lock()
+	defer tgGames.Unlock()
+	if tgGames.byChat == nil {
+		tgGames.byChat = map[string]*tgGame{}
+	}
+	tgGames.byChat[chat] = g
+}
+
+func tgGetGame(chat string) *tgGame {
+	tgGames.Lock()
+	defer tgGames.Unlock()
+	return tgGames.byChat[chat]
+}
+
+func (c *msgCtx) cmdTebakGambar() {
+	args := strings.Fields(strings.TrimSpace(c.args))
+	mode := "normal"
+	levelNum := 0
+	questionNum := 0
+	eventID := ""
+
+	if len(args) > 0 {
+		switch strings.ToLower(args[0]) {
+		case "evento", "event", "eventos":
+			mode = "evento"
+			if len(args) > 1 {
+				eventID = args[1]
+			}
+			if len(args) > 2 {
+				questionNum, _ = strconv.Atoi(args[2])
+			}
+		default:
+			levelNum, _ = strconv.Atoi(args[0])
+			if len(args) > 1 {
+				questionNum, _ = strconv.Atoi(args[1])
+			}
+			if levelNum <= 0 {
+				c.reply("Uso: " + c.app.findCommand("tebakgambar").usage)
+				return
+			}
+		}
+	}
+
+	c.reply("🧩 Preparando el reto...")
+
+	if mode == "evento" {
+		if eventID == "" {
+			v, err := fetchJSONAny(tgGameAPI+"/v1/game/event", tgHeaders)
+			if err != nil {
+				c.fail(err)
+				return
+			}
+			var ids []string
+			var titles []string
+			for _, ev := range ja(jm(jm(v)["data"])["event"]) {
+				m := jm(ev)
+				if id := jtext(m["id"]); id != "" {
+					ids = append(ids, id)
+					titles = append(titles, jtext(m["title_event"]))
+				}
+			}
+			if len(ids) == 0 {
+				c.reply("🧩 No hay eventos activos ahora mismo; usa .tebakgambar <nivel>.")
+				return
+			}
+			pick := rand.IntN(len(ids))
+			eventID = ids[pick]
+			c.reply("🧩 Evento: *" + clampText(titles[pick], 60) + "*")
+		}
+		qs, err := tgEventQuestions(eventID, 40)
+		if err != nil {
+			c.fail(err)
+			return
+		}
+		qs = tgFilterAnswered(qs)
+		if len(qs) == 0 {
+			c.reply("🧩 Ese evento no devolvió preguntas.")
+			return
+		}
+		idx := questionNum - 1
+		if idx < 0 || idx >= len(qs) {
+			idx = rand.IntN(len(qs))
+		}
+		q := qs[idx]
+		answers := make([]string, 0, len(qs))
+		for _, it := range qs {
+			answers = append(answers, it.Answer)
+		}
+		tgSetGame(c.chatKey, &tgGame{level: 0, title: "Evento " + eventID, answers: answers, current: idx})
+		caption := fmt.Sprintf("🧩 Tebak Gambar (%s) — pregunta %d/%d\n🤔 ¿Qué muestra la imagen?\n💡 .jawab para ver la respuesta", "evento", idx+1, len(qs))
+		if q.ImageURL != "" {
+			if err := c.sendImageURL(q.ImageURL, caption); err != nil {
+				c.fail(err)
+			}
+			return
+		}
+		c.reply(caption + "\n\n(La imagen no está disponible, pero la respuesta es: " + q.Answer + ")")
+		return
+	}
+
+	levels, err := tgCatalog()
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	meta := levels[rand.IntN(len(levels))]
+	if levelNum > 0 {
+		found := false
+		for _, l := range levels {
+			if l.Level == levelNum {
+				meta = l
+				found = true
+				break
+			}
+		}
+		if !found {
+			c.reply("🧩 Ese nivel no existe; hay hasta el " + strconv.Itoa(levels[len(levels)-1].Level) + ".")
+			return
+		}
+	}
+	qs, err := tgLevelQuestions(meta.Zip, true)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	qs = tgFilterAnswered(qs)
+	if len(qs) == 0 {
+		c.reply("🧩 No pude leer las preguntas de ese nivel.")
+		return
+	}
+	idx := questionNum - 1
+	if idx < 0 || idx >= len(qs) {
+		idx = rand.IntN(len(qs))
+	}
+	q := qs[idx]
+	answers := make([]string, 0, len(qs))
+	for _, it := range qs {
+		answers = append(answers, it.Answer)
+	}
+	tgSetGame(c.chatKey, &tgGame{level: meta.Level, title: meta.Title, answers: answers, current: idx})
+	caption := fmt.Sprintf("🧩 %s — pregunta %d/%d\n🤔 ¿Qué muestra la imagen?\n💡 .jawab para ver la respuesta", meta.Title, idx+1, len(qs))
+	if len(q.Image) > 0 {
+		if err := c.sendMediaItem(mediaItem{data: q.Image, mime: "image/png", caption: caption}); err != nil {
+			c.fail(err)
+		}
+		return
+	}
+	c.reply(caption + "\n\n(Sin imagen, la respuesta es: " + q.Answer + ")")
+}
+
+func tgFilterAnswered(qs []tgQuestion) []tgQuestion {
+	var out []tgQuestion
+	for _, q := range qs {
+		if strings.TrimSpace(q.Answer) == "" {
+			continue
+		}
+		if len(q.Image) == 0 && q.ImageURL == "" && q.Level == 0 && q.ID == 0 {
+			continue
+		}
+		out = append(out, q)
+	}
+	return out
+}
+
+func (c *msgCtx) cmdJawab() {
+	g := tgGetGame(c.chatKey)
+	if g == nil || len(g.answers) == 0 {
+		c.reply("🤷 No hay ningún tebak gambar activo; empieza con .tebakgambar")
+		return
+	}
+	if g.current < 0 || g.current >= len(g.answers) {
+		c.reply("🤷 No tengo la respuesta de esa pregunta.")
+		return
+	}
+	title := firstText(g.title, "Tebak Gambar")
+	c.reply(fmt.Sprintf("✅ %s — respuesta %d: *%s*", title, g.current+1, g.answers[g.current]))
+}
+
+// ── ZIP con contraseña (ZipCrypto y WinZip AES) ──
+
+var tgCRCTable = func() [256]uint32 {
+	var t [256]uint32
+	for i := 0; i < 256; i++ {
+		c := uint32(i)
+		for k := 0; k < 8; k++ {
+			if c&1 != 0 {
+				c = 0xedb88320 ^ (c >> 1)
+			} else {
+				c >>= 1
+			}
+		}
+		t[i] = c
+	}
+	return t
+}()
+
+func tgMD5(s string) string {
+	sum := md5.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+type tgZipEntry struct {
+	name        string
+	flags       uint16
+	method      uint16
+	compSize    uint32
+	localOff    uint32
+	aesStrength byte
+	aesMethod   uint16
+}
+
+func tgZipEntries(buf []byte) ([]tgZipEntry, error) {
+	if len(buf) < 22 {
+		return nil, errors.New("ZIP vacío")
+	}
+	limit := len(buf) - 65557
+	if limit < 0 {
+		limit = 0
+	}
+	eocd := -1
+	for i := len(buf) - 22; i >= limit; i-- {
+		if binary.LittleEndian.Uint32(buf[i:]) == 0x06054b50 {
+			eocd = i
+			break
+		}
+	}
+	if eocd < 0 {
+		return nil, errors.New("ZIP sin directorio")
+	}
+	count := int(binary.LittleEndian.Uint16(buf[eocd+10:]))
+	cd := int(binary.LittleEndian.Uint32(buf[eocd+16:]))
+	var entries []tgZipEntry
+	for i := 0; i < count; i++ {
+		if cd+46 > len(buf) || binary.LittleEndian.Uint32(buf[cd:]) != 0x02014b50 {
+			return nil, errors.New("directorio ZIP inválido")
+		}
+		nameLen := int(binary.LittleEndian.Uint16(buf[cd+28:]))
+		extraLen := int(binary.LittleEndian.Uint16(buf[cd+30:]))
+		commentLen := int(binary.LittleEndian.Uint16(buf[cd+32:]))
+		if cd+46+nameLen > len(buf) {
+			return nil, errors.New("entrada ZIP inválida")
+		}
+		e := tgZipEntry{
+			name:     string(buf[cd+46 : cd+46+nameLen]),
+			flags:    binary.LittleEndian.Uint16(buf[cd+8:]),
+			method:   binary.LittleEndian.Uint16(buf[cd+10:]),
+			compSize: binary.LittleEndian.Uint32(buf[cd+20:]),
+			localOff: binary.LittleEndian.Uint32(buf[cd+42:]),
+		}
+		extra := buf[cd+46+nameLen:]
+		if extraLen < len(extra) {
+			extra = extra[:extraLen]
+		}
+		for off := 0; off+4 <= len(extra); {
+			id := binary.LittleEndian.Uint16(extra[off:])
+			size := int(binary.LittleEndian.Uint16(extra[off+2:]))
+			if id == 0x9901 && size >= 7 && off+4+size <= len(extra) {
+				e.aesStrength = extra[off+8]
+				e.aesMethod = binary.LittleEndian.Uint16(extra[off+9:])
+			}
+			off += 4 + size
+		}
+		entries = append(entries, e)
+		cd += 46 + nameLen + extraLen + commentLen
+	}
+	return entries, nil
+}
+
+func tgZipExtract(buf []byte, e tgZipEntry, password []byte) ([]byte, error) {
+	off := int(e.localOff)
+	if off+30 > len(buf) || binary.LittleEndian.Uint32(buf[off:]) != 0x04034b50 {
+		return nil, errors.New("cabecera ZIP inválida")
+	}
+	nameLen := int(binary.LittleEndian.Uint16(buf[off+26:]))
+	extraLen := int(binary.LittleEndian.Uint16(buf[off+28:]))
+	start := off + 30 + nameLen + extraLen
+	end := start + int(e.compSize)
+	if end > len(buf) {
+		return nil, errors.New("datos ZIP truncados")
+	}
+	payload := buf[start:end]
+	method := e.method
+	if method == 99 {
+		out, err := tgWinZipAES(payload, password, e.aesStrength)
+		if err != nil {
+			return nil, err
+		}
+		payload = out
+		method = e.aesMethod
+		if method == 0 {
+			method = 8
+		}
+	} else if e.flags&1 != 0 {
+		payload = tgZipCrypto(payload, password)
+	}
+	switch method {
+	case 0:
+		return payload, nil
+	case 8:
+		r := flate.NewReader(bytes.NewReader(payload))
+		defer r.Close()
+		out, err := io.ReadAll(io.LimitReader(r, 32<<20))
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("método ZIP %d no soportado", method)
+}
+
+func tgZipCrypto(data, password []byte) []byte {
+	k0, k1, k2 := uint32(0x12345678), uint32(0x23456789), uint32(0x34567890)
+	update := func(b byte) {
+		k0 = (k0 >> 8) ^ tgCRCTable[byte(k0)^b]
+		k1 = (k1 + uint32(k0&0xff)) * 134775813
+		k1++
+		k2 = (k2 >> 8) ^ tgCRCTable[byte(k2)^byte(k1>>24)]
+	}
+	for _, b := range password {
+		update(b)
+	}
+	out := make([]byte, 0, len(data))
+	for _, b := range data {
+		temp := k2 | 2
+		plain := b ^ byte((temp*(temp^1)>>8)&0xff)
+		update(plain)
+		out = append(out, plain)
+	}
+	if len(out) <= 12 {
+		return nil
+	}
+	return out[12:]
+}
+
+func tgPBKDF2SHA1(password, salt []byte, iter, keyLen int) []byte {
+	prf := hmac.New(sha1.New, password)
+	hashLen := prf.Size()
+	blocks := (keyLen + hashLen - 1) / hashLen
+	derived := make([]byte, 0, blocks*hashLen)
+	var buf [4]byte
+	u := make([]byte, hashLen)
+	for block := 1; block <= blocks; block++ {
+		prf.Reset()
+		prf.Write(salt)
+		binary.BigEndian.PutUint32(buf[:], uint32(block))
+		prf.Write(buf[:])
+		t := prf.Sum(nil)
+		copy(u, t)
+		for n := 2; n <= iter; n++ {
+			prf.Reset()
+			prf.Write(u)
+			u = prf.Sum(u[:0])
+			for i := range t {
+				t[i] ^= u[i]
+			}
+		}
+		derived = append(derived, t...)
+	}
+	return derived[:keyLen]
+}
+
+// tgAESCTRLittle usa el contador little-endian que espera WinZip AES.
+func tgAESCTRLittle(key, data []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	counter := make([]byte, 16)
+	stream := make([]byte, 16)
+	out := make([]byte, len(data))
+	for off := 0; off < len(data); off += 16 {
+		for j := 0; j < 16; j++ {
+			counter[j]++
+			if counter[j] != 0 {
+				break
+			}
+		}
+		block.Encrypt(stream, counter)
+		n := len(data) - off
+		if n > 16 {
+			n = 16
+		}
+		for j := 0; j < n; j++ {
+			out[off+j] = data[off+j] ^ stream[j]
+		}
+	}
+	return out, nil
+}
+
+func tgWinZipAES(data, password []byte, strength byte) ([]byte, error) {
+	keyLen := 32
+	switch strength {
+	case 1:
+		keyLen = 16
+	case 2:
+		keyLen = 24
+	}
+	saltLen := keyLen / 2
+	if len(data) < saltLen+12 {
+		return nil, errors.New("datos AES truncados")
+	}
+	salt := data[:saltLen]
+	verify := data[saltLen : saltLen+2]
+	ciphertext := data[saltLen+2 : len(data)-10]
+	tag := data[len(data)-10:]
+	derived := tgPBKDF2SHA1(password, salt, 1000, keyLen*2+2)
+	if !hmac.Equal(derived[keyLen*2:], verify) {
+		return nil, errors.New("contraseña AES incorrecta")
+	}
+	mac := hmac.New(sha1.New, derived[keyLen:keyLen*2])
+	mac.Write(ciphertext)
+	if !hmac.Equal(mac.Sum(nil)[:10], tag) {
+		return nil, errors.New("firma AES inválida")
+	}
+	return tgAESCTRLittle(derived[:keyLen], ciphertext)
+}
+
+// tgDecodeName descifra el nombre de la entrada (lleva la respuesta).
+func tgDecodeName(hexName string) (tgQuestion, error) {
+	raw, err := hex.DecodeString(strings.TrimSpace(hexName))
+	if err != nil {
+		return tgQuestion{}, err
+	}
+	block, err := aes.NewCipher([]byte(tgAESKey))
+	if err != nil {
+		return tgQuestion{}, err
+	}
+	n := len(raw) / 16 * 16
+	if n == 0 {
+		return tgQuestion{}, errors.New("nombre cifrado inválido")
+	}
+	out := make([]byte, n)
+	cipher.NewCBCDecrypter(block, []byte(tgAESIV)).CryptBlocks(out, raw[:n])
+	name := strings.TrimRight(string(out), "\x00")
+	name = regexp.MustCompile(`(?i)\.(png|jpg|jpeg)$`).ReplaceAllString(name, "")
+	parts := strings.Split(name, "#")
+	if len(parts) < 4 {
+		return tgQuestion{}, errors.New("nombre con formato desconocido")
+	}
+	id, _ := strconv.Atoi(strings.TrimSpace(parts[0]))
+	level, _ := strconv.Atoi(strings.TrimSpace(parts[2]))
+	return tgQuestion{
+		ID:     id,
+		Level:  level,
+		Type:   strings.TrimSpace(parts[1]),
+		Answer: strings.TrimSpace(strings.Join(parts[3:], "#")),
+	}, nil
 }

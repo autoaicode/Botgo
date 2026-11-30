@@ -333,7 +333,11 @@ Todas usan APIs públicas gratuitas (ninguna necesita clave):
 | `.nombre <nombre>` | Edad, género y país probables |
 | `.feriados <código> [año]` | Feriados oficiales (ej. `.feriados CO`) |
 | `.producto <código>` | Info nutricional (Open Food Facts) |
-| `.musica <artista>` / `.letra <artista> - <canción>` | MusicBrainz y letras (lyrics.ovh y respaldo de YOSOYYO) |
+| `.musica <artista>` / `.letra <artista> - <canción>` | MusicBrainz y letras (Musixmatch, con lyrics.ovh y YOSOYYO de respaldo) |
+| `.lrc <artista> - <canción>` | Letra sincronizada por Musixmatch, enviada como archivo `.lrc` |
+| `.bili <búsqueda>` | Busca videos en Bilibili (título, autor, duración y enlace) |
+| `.bilitop` | Animes en tendencia de Bilibili |
+| `.komik <búsqueda>` / `.komik ultimos` / `.komik info <slug>` | Cómics en Komikcast (portada, sinopsis y capítulos) |
 | `.deporte <equipo>` | Ficha de equipo (TheSportsDB) |
 | `.covid [país]` | Datos de COVID-19 |
 | `.app <búsqueda>` / `.universidad <país>` | App Store y universidades |
@@ -353,6 +357,8 @@ Todas usan APIs públicas gratuitas (ninguna necesita clave):
 | `.dato` | Dato curioso al azar |
 | `.consejo` | Consejo al azar |
 | `.aburrido` | Actividad para no aburrirte |
+| `.tebakgambar [nivel\|evento] [número]` | Reto de adivinar la imagen (Tebak Gambar) |
+| `.jawab` | Revela la respuesta del último reto |
 | `.http <código>` | Gato con el significado del código HTTP |
 
 ### Grupos (solo administradores, salvo `.warns`)
