@@ -23,8 +23,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/md5"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"image"
@@ -34,6 +38,7 @@ import (
 	"io"
 	"math"
 	"math/rand/v2"
+	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -43,6 +48,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,7 +72,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.5.0"
+	botVersion = "1.6.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Rendimiento: mensajes procesados en paralelo y tamaño de la cola.
@@ -950,6 +956,160 @@ func (app *App) initCommands() {
 		desc: "Borra una respuesta automática", cat: "Extras", run: (*msgCtx).cmdDelReply})
 	add(&command{name: "replies", aliases: []string{"respuestas"}, usage: ".replies",
 		desc: "Lista las respuestas automáticas", cat: "Extras", run: (*msgCtx).cmdReplies})
+
+	// Descargas con APIs gratuitas (portadas de Bot.python)
+	add(&command{name: "instagram", aliases: []string{"insta", "ig"}, usage: ".instagram <enlace>",
+		desc: "Descarga foto o video de Instagram", cat: "Descargas", run: (*msgCtx).cmdInstagram})
+	add(&command{name: "facebook", aliases: []string{"fb"}, usage: ".facebook <enlace>",
+		desc: "Descarga un video de Facebook", cat: "Descargas", run: (*msgCtx).cmdFacebook})
+	add(&command{name: "fbstalk", aliases: []string{}, usage: ".fbstalk <enlace>",
+		desc: "Info de un video o perfil de Facebook", cat: "Descargas", run: (*msgCtx).cmdFbstalk})
+	add(&command{name: "spotify", aliases: []string{}, usage: ".spotify <búsqueda>",
+		desc: "Busca canciones en Spotify", cat: "Descargas", run: (*msgCtx).cmdSpotify})
+	add(&command{name: "spotifydl", aliases: []string{}, usage: ".spotifydl <enlace>",
+		desc: "Descarga una canción de Spotify", cat: "Descargas", run: (*msgCtx).cmdSpotifyDL})
+	add(&command{name: "mediafire", aliases: []string{"mf"}, usage: ".mediafire <enlace>",
+		desc: "Descarga un archivo de MediaFire", cat: "Descargas", run: (*msgCtx).cmdMediafire})
+	add(&command{name: "captura", aliases: []string{"ssweb", "screenshot"}, usage: ".captura <url>",
+		desc: "Captura de pantalla de una web", cat: "Descargas", run: (*msgCtx).cmdCaptura})
+	add(&command{name: "tourl", aliases: []string{}, usage: ".tourl <url>",
+		desc: "Sube un archivo y devuelve enlaces", cat: "Descargas", run: (*msgCtx).cmdToURL})
+	add(&command{name: "ytmusic", aliases: []string{}, usage: ".ytmusic <búsqueda>",
+		desc: "Busca música en YouTube Music", cat: "Descargas", run: (*msgCtx).cmdYTMusic})
+
+	// IA
+	add(&command{name: "deepseek", aliases: []string{"ds"}, usage: ".deepseek <pregunta>",
+		desc: "Pregunta a la IA DeepSeek", cat: "IA", run: (*msgCtx).cmdDeepSeek})
+	add(&command{name: "deepai", aliases: []string{}, usage: ".deepai <pregunta>",
+		desc: "Chatea con la IA de DeepAI", cat: "IA", run: (*msgCtx).cmdDeepAI})
+	add(&command{name: "humanizar", aliases: []string{}, usage: ".humanizar [estilo] <texto>",
+		desc: "Reescribe un texto para que suene humano", cat: "IA", run: (*msgCtx).cmdHumanizar})
+	add(&command{name: "tts", aliases: []string{"voz"}, usage: ".tts <texto>",
+		desc: "Convierte un texto en voz", cat: "IA", run: (*msgCtx).cmdTTS})
+	add(&command{name: "brat", aliases: []string{}, usage: ".brat <texto>",
+		desc: "Imagen con el estilo brat", cat: "IA", run: (*msgCtx).cmdBrat})
+	add(&command{name: "bratvid", aliases: []string{}, usage: ".bratvid <texto>",
+		desc: "Video con el estilo brat", cat: "IA", run: (*msgCtx).cmdBratVid})
+	add(&command{name: "banner", aliases: []string{}, usage: ".banner <texto>",
+		desc: "Banner de bienvenida con tu texto", cat: "IA", run: (*msgCtx).cmdBanner})
+	add(&command{name: "cumple", aliases: []string{}, usage: ".cumple <nombre> <edad> <fecha>",
+		desc: "Tarjeta de cumpleaños", cat: "IA", run: (*msgCtx).cmdCumple})
+	add(&command{name: "nivel", aliases: []string{}, usage: ".nivel <nombre> <nivel> <xp> <máx>",
+		desc: "Tarjeta de nivel", cat: "IA", run: (*msgCtx).cmdNivel})
+	add(&command{name: "apistatus", aliases: []string{"api"}, usage: ".apistatus",
+		desc: "Consumo de la API de YOSOYYO", cat: "IA", run: (*msgCtx).cmdAPIStatus})
+
+	// Consultas y utilidades
+	add(&command{name: "wiki", aliases: []string{"wikipedia"}, usage: ".wiki <tema>",
+		desc: "Resumen de Wikipedia", cat: "Utilidades", run: (*msgCtx).cmdWiki})
+	add(&command{name: "traducir", aliases: []string{"tr"}, usage: ".traducir <idioma> <texto>",
+		desc: "Traduce desde español", cat: "Utilidades", run: (*msgCtx).cmdTraducir})
+	add(&command{name: "noticias", aliases: []string{"news"}, usage: ".noticias",
+		desc: "Titulares de BBC Mundo y El País", cat: "Utilidades", run: (*msgCtx).cmdNoticias})
+	add(&command{name: "publicar", aliases: []string{"telegraph"}, usage: ".publicar [título |] <texto>",
+		desc: "Publica un texto largo en telegra.ph", cat: "Utilidades", run: (*msgCtx).cmdPublicar})
+	add(&command{name: "claves", aliases: []string{}, usage: ".claves",
+		desc: "Estado de las claves de APIs", cat: "Utilidades", run: (*msgCtx).cmdClaves})
+	add(&command{name: "buscar", aliases: []string{"find"}, usage: ".buscar <texto>",
+		desc: "Encuentra un comando por nombre o tema", cat: "Utilidades", run: (*msgCtx).cmdBuscar})
+	add(&command{name: "info", aliases: []string{}, usage: ".info",
+		desc: "Tus datos de WhatsApp", cat: "Utilidades", run: (*msgCtx).cmdInfo})
+	add(&command{name: "salud", aliases: []string{"health"}, usage: ".salud",
+		desc: "Estado del bot y de la API", cat: "Utilidades", run: (*msgCtx).cmdSalud})
+
+	// Datos y consultas rápidas
+	add(&command{name: "cripto", aliases: []string{"coin"}, usage: ".cripto <moneda>",
+		desc: "Precio de una criptomoneda", cat: "Consultas", run: (*msgCtx).cmdCripto})
+	add(&command{name: "divisa", aliases: []string{"cambio"}, usage: ".divisa <cantidad> <de> <a>",
+		desc: "Convierte divisas (ej. 100 USD EUR)", cat: "Consultas", run: (*msgCtx).cmdDivisa})
+	add(&command{name: "sismos", aliases: []string{"terremotos"}, usage: ".sismos",
+		desc: "Últimos sismos de magnitud 2.5+", cat: "Consultas", run: (*msgCtx).cmdSismos})
+	add(&command{name: "pokemon", aliases: []string{}, usage: ".pokemon <nombre>",
+		desc: "Datos de un Pokémon", cat: "Consultas", run: (*msgCtx).cmdPokemon})
+	add(&command{name: "github", aliases: []string{"gh"}, usage: ".github <usuario>",
+		desc: "Perfil de GitHub", cat: "Consultas", run: (*msgCtx).cmdGithub})
+	add(&command{name: "ip", aliases: []string{}, usage: ".ip <ip o dominio>",
+		desc: "Geolocaliza una IP", cat: "Consultas", run: (*msgCtx).cmdIP})
+	add(&command{name: "dns", aliases: []string{}, usage: ".dns <dominio> [tipo]",
+		desc: "Consulta DNS (A, MX, TXT…)", cat: "Consultas", run: (*msgCtx).cmdDNS})
+	add(&command{name: "whois", aliases: []string{}, usage: ".whois <dominio>",
+		desc: "Registro y caducidad de un dominio", cat: "Consultas", run: (*msgCtx).cmdWhois})
+	add(&command{name: "nasa", aliases: []string{}, usage: ".nasa [tema]",
+		desc: "Foto del día o imágenes de la NASA", cat: "Consultas", run: (*msgCtx).cmdNASA})
+	add(&command{name: "receta", aliases: []string{"comida"}, usage: ".receta [plato]",
+		desc: "Receta con ingredientes e instrucciones", cat: "Consultas", run: (*msgCtx).cmdReceta})
+	add(&command{name: "trago", aliases: []string{"cocktail"}, usage: ".trago [nombre]",
+		desc: "Cóctel con ingredientes y preparación", cat: "Consultas", run: (*msgCtx).cmdTrago})
+	add(&command{name: "serie", aliases: []string{}, usage: ".serie <título>",
+		desc: "Busca una serie de televisión", cat: "Consultas", run: (*msgCtx).cmdSerie})
+	add(&command{name: "anime", aliases: []string{}, usage: ".anime <título>",
+		desc: "Busca un anime", cat: "Consultas", run: (*msgCtx).cmdAnime})
+	add(&command{name: "libro", aliases: []string{}, usage: ".libro <título>",
+		desc: "Busca un libro en Open Library", cat: "Consultas", run: (*msgCtx).cmdLibro})
+	add(&command{name: "aire", aliases: []string{}, usage: ".aire <ciudad>",
+		desc: "Calidad del aire de una ciudad", cat: "Consultas", run: (*msgCtx).cmdAire})
+	add(&command{name: "pais", aliases: []string{"country"}, usage: ".pais <nombre>",
+		desc: "Datos de un país", cat: "Consultas", run: (*msgCtx).cmdPais})
+	add(&command{name: "stack", aliases: []string{"so"}, usage: ".stack <búsqueda>",
+		desc: "Preguntas de Stack Overflow", cat: "Consultas", run: (*msgCtx).cmdStack})
+	add(&command{name: "radio", aliases: []string{}, usage: ".radio <nombre>",
+		desc: "Emisoras de radio en línea", cat: "Consultas", run: (*msgCtx).cmdRadio})
+	add(&command{name: "mc", aliases: []string{"minecraft"}, usage: ".mc <servidor>",
+		desc: "Estado de un servidor de Minecraft", cat: "Consultas", run: (*msgCtx).cmdMC})
+	add(&command{name: "carta", aliases: []string{}, usage: ".carta [cantidad]",
+		desc: "Saca cartas de la baraja", cat: "Consultas", run: (*msgCtx).cmdCarta})
+	add(&command{name: "trivia", aliases: []string{}, usage: ".trivia",
+		desc: "Pregunta de trivia con opciones", cat: "Consultas", run: (*msgCtx).cmdTrivia})
+	add(&command{name: "wayback", aliases: []string{}, usage: ".wayback <url>",
+		desc: "Copia antigua de una página", cat: "Consultas", run: (*msgCtx).cmdWayback})
+	add(&command{name: "sol", aliases: []string{}, usage: ".sol <ciudad>",
+		desc: "Amanecer y atardecer de una ciudad", cat: "Consultas", run: (*msgCtx).cmdSol})
+	add(&command{name: "accion", aliases: []string{"stock"}, usage: ".accion <símbolo>",
+		desc: "Precio de una acción o divisa", cat: "Consultas", run: (*msgCtx).cmdAccion})
+	add(&command{name: "iss", aliases: []string{}, usage: ".iss",
+		desc: "Dónde está la Estación Espacial", cat: "Consultas", run: (*msgCtx).cmdISS})
+	add(&command{name: "color", aliases: []string{}, usage: ".color <hex>",
+		desc: "Datos de un color (ej. 24b1e0)", cat: "Consultas", run: (*msgCtx).cmdColor})
+	add(&command{name: "nombre", aliases: []string{}, usage: ".nombre <nombre>",
+		desc: "Edad, género y país probables", cat: "Consultas", run: (*msgCtx).cmdNombre})
+	add(&command{name: "feriados", aliases: []string{}, usage: ".feriados <código país> [año]",
+		desc: "Feriados oficiales (ej. .feriados CO)", cat: "Consultas", run: (*msgCtx).cmdFeriados})
+	add(&command{name: "cerveza", aliases: []string{}, usage: ".cerveza <nombre>",
+		desc: "Cervecerías de Open Brewery DB", cat: "Consultas", run: (*msgCtx).cmdCerveza})
+	add(&command{name: "producto", aliases: []string{}, usage: ".producto <código de barras>",
+		desc: "Info nutricional de un producto", cat: "Consultas", run: (*msgCtx).cmdProducto})
+	add(&command{name: "musica", aliases: []string{}, usage: ".musica <artista>",
+		desc: "Ficha de un artista en MusicBrainz", cat: "Consultas", run: (*msgCtx).cmdMusica})
+	add(&command{name: "letra", aliases: []string{}, usage: ".letra <artista> - <canción>",
+		desc: "Letra de una canción", cat: "Consultas", run: (*msgCtx).cmdLetra})
+	add(&command{name: "deporte", aliases: []string{}, usage: ".deporte <equipo>",
+		desc: "Ficha de un equipo (TheSportsDB)", cat: "Consultas", run: (*msgCtx).cmdDeporte})
+	add(&command{name: "covid", aliases: []string{}, usage: ".covid [país]",
+		desc: "Datos de COVID-19", cat: "Consultas", run: (*msgCtx).cmdCovid})
+	add(&command{name: "app", aliases: []string{}, usage: ".app <búsqueda>",
+		desc: "Busca apps en la App Store", cat: "Consultas", run: (*msgCtx).cmdApp})
+	add(&command{name: "universidad", aliases: []string{}, usage: ".universidad <país>",
+		desc: "Universidades de un país", cat: "Consultas", run: (*msgCtx).cmdUniversidad})
+	add(&command{name: "mar", aliases: []string{}, usage: ".mar <ciudad>",
+		desc: "Oleaje y periodo de olas", cat: "Consultas", run: (*msgCtx).cmdMar})
+	add(&command{name: "f1", aliases: []string{}, usage: ".f1",
+		desc: "Resultados de la última carrera de F1", cat: "Consultas", run: (*msgCtx).cmdF1})
+	add(&command{name: "http", aliases: []string{}, usage: ".http <código>",
+		desc: "Gato con el significado de un código HTTP", cat: "Diversión", run: (*msgCtx).cmdHTTP})
+	add(&command{name: "dato", aliases: []string{}, usage: ".dato",
+		desc: "Dato curioso al azar", cat: "Diversión", run: (*msgCtx).cmdDato})
+	add(&command{name: "perro", aliases: []string{}, usage: ".perro",
+		desc: "Foto de un perro", cat: "Diversión", run: (*msgCtx).cmdPerro})
+	add(&command{name: "gato", aliases: []string{}, usage: ".gato",
+		desc: "Foto de un gato", cat: "Diversión", run: (*msgCtx).cmdGato})
+	add(&command{name: "zorro", aliases: []string{}, usage: ".zorro",
+		desc: "Foto de un zorro", cat: "Diversión", run: (*msgCtx).cmdZorro})
+	add(&command{name: "chiste", aliases: []string{}, usage: ".chiste",
+		desc: "Un chiste malo", cat: "Diversión", run: (*msgCtx).cmdChiste})
+	add(&command{name: "consejo", aliases: []string{}, usage: ".consejo",
+		desc: "Un consejo al azar", cat: "Diversión", run: (*msgCtx).cmdConsejo})
+	add(&command{name: "aburrido", aliases: []string{}, usage: ".aburrido",
+		desc: "Una actividad para no aburrirte", cat: "Diversión", run: (*msgCtx).cmdAburrido})
 }
 
 func (app *App) findCommand(name string) *command {
@@ -1497,7 +1657,13 @@ func (c *msgCtx) downloadMedia(video bool) {
 
 	bin, err := exec.LookPath(ytdlpPath)
 	if err != nil {
-		c.reply("❌ Falta *yt-dlp* para descargar de " + platform + ".\n\n*TikTok*, *Kwai* y *Pinterest* funcionan sin instalarlo. Para `.play` y `.video` de YouTube/Facebook necesitas yt-dlp en el servidor; si tu hosting no deja instalarlo, sube el binario `yt-dlp_linux` y define `YTDLP_PATH=./yt-dlp` (ver README).")
+		// Sin yt-dlp se usan las APIs gratuitas (YOSOYYO y TubeAPI), que tampoco
+		// necesitan instalar nada: es lo que hace el bot de Python.
+		if platform == "YouTube" {
+			c.youtubeAPI(video, height, target)
+			return
+		}
+		c.reply("❌ Falta *yt-dlp* para descargar de " + platform + ".\n\nSin instalarlo funcionan: *.tiktok*, *.instagram*, *.facebook*, *.spotify*, *.spotifydl*, *.mediafire*, *.pinterest* y *.play*/*.video* de YouTube.")
 		return
 	}
 
@@ -2710,7 +2876,9 @@ func (c *msgCtx) cmdAI() {
 		return
 	}
 	if aiKey == "" {
-		c.reply("🤖 La IA no está configurada.\n\nDefine `AI_API_KEY` (y opcionalmente `AI_BASE_URL`, `AI_MODEL`) y reinicia el bot.")
+		// Sin clave propia se usa DeepSeek de YOSOYYO (gratis), igual que el
+		// bot de Python.
+		c.cmdDeepSeek()
 		return
 	}
 	if !aiModelAllowed() {
@@ -2778,6 +2946,3007 @@ func (c *msgCtx) cmdAI() {
 		return
 	}
 	c.reply(fmt.Sprintf("%s\n\n_🤖 %s · %d/%d usos hoy_", answer, aiModel, used, aiDailyLimit))
+}
+
+// ─────────────────── APIs gratuitas (portadas de Bot.python) ───────────────────
+//
+// Estos métodos vienen del bot de Telegram de Andresv27728/Bot.python. Todas
+// las claves que usan son públicas y gratuitas, así que funcionan en un hosting
+// donde no se puede instalar nada.
+
+const (
+	yosoKey       = "yosoyyo_free"
+	yosoMaxUpload = 45 << 20
+	tubeAPIKey    = "66d0abdc85f3b52ac9df11d95ebce90a"
+	tubeAPIWorker = "https://royal-forest-deb8.holy-breeze-fec5.workers.dev/"
+)
+
+var (
+	yosoBases = []string{
+		"https://api-yosoyyo-api-ofc.onrender.com",
+		"https://yosoyyo-api-2.onrender.com",
+	}
+	apiHTTP = &http.Client{Timeout: 60 * time.Second}
+)
+
+func buildURL(base string, q map[string]string) string {
+	if len(q) == 0 {
+		return base
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return base
+	}
+	vals := u.Query()
+	for k, v := range q {
+		vals.Set(k, v)
+	}
+	u.RawQuery = vals.Encode()
+	return u.String()
+}
+
+func firstText(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// jtext devuelve cualquier valor JSON como texto.
+func jtext(v any) string {
+	switch t := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return t
+	case bool:
+		return strconv.FormatBool(t)
+	case float64:
+		if t == math.Trunc(t) && math.Abs(t) < 1e15 {
+			return strconv.FormatInt(int64(t), 10)
+		}
+		return strconv.FormatFloat(t, 'f', -1, 64)
+	default:
+		b, _ := json.Marshal(t)
+		return string(b)
+	}
+}
+
+func jm(v any) map[string]any {
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	return map[string]any{}
+}
+
+func ja(v any) []any {
+	if l, ok := v.([]any); ok {
+		return l
+	}
+	return nil
+}
+
+func numf(m map[string]any, key string) float64 {
+	f, _ := m[key].(float64)
+	return f
+}
+
+func strList(v any) []string {
+	var out []string
+	for _, item := range ja(v) {
+		if s := jtext(item); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// doRequest hace una petición HTTP y devuelve estado, cuerpo y tipo de contenido.
+func doRequest(method, u string, headers map[string]string, body []byte, timeout time.Duration) (int, []byte, string, error) {
+	req, err := http.NewRequest(method, u, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, "", err
+	}
+	req.Header.Set("User-Agent", browserUA)
+	req.Header.Set("Accept-Language", "es,en;q=0.8")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	client := apiHTTP
+	if timeout > 0 {
+		client = &http.Client{Timeout: timeout}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	return resp.StatusCode, data, resp.Header.Get("Content-Type"), err
+}
+
+// fetchJSONAny trae un JSON arbitrario (mapas y listas sin tipar).
+func fetchJSONAny(u string, headers map[string]string) (any, error) {
+	h := map[string]string{"Accept": "application/json"}
+	for k, v := range headers {
+		h[k] = v
+	}
+	status, body, _, err := doRequest(http.MethodGet, u, h, nil, 45*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", status)
+	}
+	var out any
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, errors.New("el servicio devolvió algo que no es JSON")
+	}
+	return out, nil
+}
+
+func getMap(u string) (map[string]any, error) {
+	v, err := fetchJSONAny(u, nil)
+	if err != nil {
+		return nil, err
+	}
+	return jm(v), nil
+}
+
+// ── YOSOYYO API ──
+
+func yosoCall(path string, q map[string]string, method, accept string, payload any, timeout time.Duration) ([]byte, string, error) {
+	params := map[string]string{"apiKey": yosoKey}
+	for k, v := range q {
+		params[k] = v
+	}
+	headers := map[string]string{"Accept": accept}
+	var body []byte
+	if payload != nil {
+		body, _ = json.Marshal(payload)
+		headers["Content-Type"] = "application/json"
+	}
+	var problems []string
+	detail := ""
+	for _, base := range yosoBases {
+		status, data, ctype, err := doRequest(method, buildURL(base+path, params), headers, body, timeout)
+		if err != nil {
+			problems = append(problems, base+": "+err.Error())
+			continue
+		}
+		if status == http.StatusOK && len(data) > 0 {
+			return data, ctype, nil
+		}
+		var parsed map[string]any
+		if json.Unmarshal(data, &parsed) == nil {
+			if msg := firstText(jtext(parsed["message"]), jtext(parsed["error"])); msg != "" {
+				detail = msg
+			}
+		}
+		problems = append(problems, fmt.Sprintf("%s: HTTP %d", base, status))
+	}
+	if detail != "" {
+		return nil, "", errors.New(detail)
+	}
+	if len(problems) == 0 {
+		return nil, "", errors.New("la API de YOSOYYO no respondió")
+	}
+	return nil, "", errors.New("la API de YOSOYYO no respondió bien (" + problems[len(problems)-1] + ")")
+}
+
+func yosoJSON(path string, q map[string]string, timeout time.Duration) (any, error) {
+	body, _, err := yosoCall(path, q, http.MethodGet, "application/json", nil, timeout)
+	if err != nil {
+		return nil, err
+	}
+	var data any
+	if err := json.Unmarshal(body, &data); err != nil {
+		return nil, errors.New("la API devolvió una respuesta que no entiendo")
+	}
+	if m, ok := data.(map[string]any); ok {
+		if okStatus, isBool := m["status"].(bool); isBool && !okStatus {
+			return nil, errors.New(firstText(jtext(m["message"]), "la API rechazó la petición"))
+		}
+		if result, exists := m["result"]; exists && result != nil {
+			return result, nil
+		}
+	}
+	return data, nil
+}
+
+func yosoPost(path string, payload any, timeout time.Duration) (any, error) {
+	body, _, err := yosoCall(path, nil, http.MethodPost, "application/json", payload, timeout)
+	if err != nil {
+		return nil, err
+	}
+	var data any
+	if err := json.Unmarshal(body, &data); err != nil {
+		return nil, errors.New("la API devolvió una respuesta que no entiendo")
+	}
+	return data, nil
+}
+
+func yosoBytes(path string, q map[string]string, timeout time.Duration) ([]byte, error) {
+	body, ctype, err := yosoCall(path, q, http.MethodGet, "image/*,audio/*,video/*,*/*;q=0.5", nil, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(ctype, "image/") || strings.HasPrefix(ctype, "audio/") || strings.HasPrefix(ctype, "video/") {
+		return body, nil
+	}
+	var data map[string]any
+	if json.Unmarshal(body, &data) == nil {
+		if active, _ := data["status"].(bool); active {
+			return nil, errors.New("la API devolvió datos en vez del archivo; prueba otra vez")
+		}
+		if msg := jtext(data["message"]); msg != "" {
+			return nil, errors.New(msg)
+		}
+	}
+	return nil, errors.New("la API no devolvió ningún archivo")
+}
+
+func (c *msgCtx) needArg(name string) (string, bool) {
+	arg := strings.TrimSpace(c.args)
+	if arg == "" {
+		if cmd := c.app.findCommand(name); cmd != nil {
+			c.reply("Uso: " + cmd.usage)
+		} else {
+			c.reply("Faltan argumentos para ." + name)
+		}
+		return "", false
+	}
+	return arg, true
+}
+
+func (c *msgCtx) fail(err error) {
+	c.reply("❌ " + clampText(err.Error(), 800))
+}
+
+func (c *msgCtx) sendImageURL(u, caption string) error {
+	data, err := fetchBytes(u, 12<<20)
+	if err != nil {
+		return err
+	}
+	return c.sendMediaItem(mediaItem{data: data, mime: http.DetectContentType(data), caption: caption})
+}
+
+func (c *msgCtx) sendVideoURL(u, caption string) error {
+	data, err := fetchBytes(u, 50<<20)
+	if err != nil {
+		return err
+	}
+	return c.sendMediaItem(mediaItem{data: data, video: true, mime: "video/mp4", caption: caption})
+}
+
+func (c *msgCtx) sendDocumentFile(data []byte, name, caption, mimeType string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	resp, err := c.client.Upload(ctx, data, whatsmeow.MediaDocument)
+	if err != nil {
+		return err
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	msg := &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
+		URL:           proto.String(resp.URL),
+		DirectPath:    proto.String(resp.DirectPath),
+		MediaKey:      resp.MediaKey,
+		FileEncSHA256: resp.FileEncSHA256,
+		FileSHA256:    resp.FileSHA256,
+		FileLength:    proto.Uint64(resp.FileLength),
+		Mimetype:      proto.String(mimeType),
+		FileName:      proto.String(clampText(name, 120)),
+		Caption:       proto.String(clampText(caption, 200)),
+	}}
+	_, err = c.client.SendMessage(ctx, c.chat, msg)
+	return err
+}
+
+// ── TikTok (tikwm.com): video sin marca de agua y búsqueda ──
+
+var tiktokGate struct {
+	sync.Mutex
+	last time.Time
+}
+
+func tikwmURL(u string) string {
+	u = strings.TrimSpace(u)
+	if strings.HasPrefix(u, "//") {
+		return "https:" + u
+	}
+	if strings.HasPrefix(u, "/") {
+		return "https://www.tikwm.com" + u
+	}
+	return u
+}
+
+func tikwmGet(u string, xhr bool) (map[string]any, error) {
+	tiktokGate.Lock()
+	if wait := time.Until(tiktokGate.last.Add(1250 * time.Millisecond)); wait > 0 {
+		time.Sleep(wait)
+	}
+	tiktokGate.last = time.Now()
+	tiktokGate.Unlock()
+
+	headers := map[string]string{
+		"Accept":  "application/json, text/plain, */*",
+		"Referer": "https://www.tikwm.com/",
+	}
+	if xhr {
+		headers["X-Requested-With"] = "XMLHttpRequest"
+	}
+	status, body, _, err := doRequest(http.MethodGet, u, headers, nil, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("TikTok respondió HTTP %d", status)
+	}
+	var data map[string]any
+	if err := json.Unmarshal(body, &data); err != nil {
+		return nil, errors.New("TikTok devolvió una respuesta que no entiendo")
+	}
+	if code, _ := data["code"].(float64); code != 0 {
+		return nil, errors.New(firstText(jtext(data["msg"]), "TikTok no aceptó esa petición"))
+	}
+	return data, nil
+}
+
+func tikwmMedia(item map[string]any) ([]mediaItem, string, error) {
+	author := jm(item["author"])
+	unique := jtext(author["unique_id"])
+	nick := jtext(author["nickname"])
+	title := strings.Join(strings.Fields(jtext(item["title"])), " ")
+	caption := "🎬 " + firstText(title, "Video de TikTok")
+	if unique != "" || nick != "" {
+		who := nick
+		if unique != "" {
+			if who != "" && who != unique {
+				who += " (@" + unique + ")"
+			} else {
+				who = "@" + unique
+			}
+		}
+		caption += "\n👤 " + who
+	}
+
+	var items []mediaItem
+	if images := strList(item["images"]); len(images) > 0 {
+		max := len(images)
+		if max > 10 {
+			max = 10
+		}
+		for _, img := range images[:max] {
+			data, err := fetchBytes(tikwmURL(img), 12<<20)
+			if err != nil {
+				continue
+			}
+			items = append(items, mediaItem{data: data, mime: http.DetectContentType(data)})
+		}
+	} else {
+		play := tikwmURL(jtext(item["play"]))
+		if play == "" {
+			return nil, "", errors.New("no encontré el video en ese enlace de TikTok")
+		}
+		data, err := fetchBytes(play, 50<<20)
+		if err != nil {
+			return nil, "", err
+		}
+		items = append(items, mediaItem{data: data, video: true, mime: "video/mp4"})
+	}
+	if len(items) == 0 {
+		return nil, "", errors.New("no pude descargar el video de TikTok")
+	}
+	return items, caption, nil
+}
+
+func tikwmVideo(link string) ([]mediaItem, string, error) {
+	link = strings.TrimSpace(link)
+	if !strings.HasPrefix(strings.ToLower(link), "http") {
+		link = "https://" + strings.TrimLeft(link, "/")
+	}
+	data, err := tikwmGet(buildURL("https://www.tikwm.com/api/", map[string]string{"url": link, "hd": "1"}), false)
+	if err != nil {
+		return nil, "", err
+	}
+	item := jm(data["data"])
+	if len(item) == 0 {
+		return nil, "", errors.New("ese video no existe, es privado o lo borraron")
+	}
+	if jtext(item["status"]) == "pending" || jtext(item["video_id"]) == "0" {
+		return nil, "", errors.New("el video aún se está procesando; inténtalo otra vez")
+	}
+	return tikwmMedia(item)
+}
+
+func tikwmSearch(q string) ([]map[string]any, error) {
+	data, err := tikwmGet(buildURL("https://www.tikwm.com/api/feed/search/", map[string]string{
+		"keywords": q, "count": "20", "cursor": "0", "web": "1", "hd": "1",
+	}), true)
+	if err != nil {
+		return nil, err
+	}
+	var out []map[string]any
+	for _, v := range ja(jm(data["data"])["videos"]) {
+		out = append(out, jm(v))
+	}
+	return out, nil
+}
+
+func (c *msgCtx) tiktokSearchAlbum(q string) {
+	c.reply("🔎 Buscando en TikTok: *" + clampText(q, 80) + "*")
+	videos, err := tikwmSearch(q)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if len(videos) == 0 {
+		c.reply("🔍 No encontré videos de «" + clampText(q, 80) + "» en TikTok.")
+		return
+	}
+	var items []mediaItem
+	caption := "🎬 TikTok · " + clampText(q, 80)
+	for _, v := range videos {
+		if len(items) >= 10 || len(items) >= 3 && items[0].video {
+			break
+		}
+		media, cap, err := tikwmMedia(v)
+		if err != nil {
+			continue
+		}
+		items = append(items, media...)
+		if len(caption) < 40 {
+			caption = cap
+		}
+	}
+	if len(items) == 0 {
+		c.reply("❌ Encontré videos, pero no pude bajar ninguno.")
+		return
+	}
+	if len(items) > 10 {
+		items = items[:10]
+	}
+	if err := c.sendMediaItems(items, caption); err != nil {
+		c.fail(err)
+	}
+}
+
+// ── Instagram, Facebook y Spotify (API de YOSOYYO) ──
+
+func (c *msgCtx) cmdInstagram() {
+	link, ok := c.needArg("instagram")
+	if !ok {
+		return
+	}
+	if !strings.HasPrefix(strings.ToLower(link), "http") {
+		link = "https://" + strings.TrimLeft(link, "/")
+	}
+	c.reply("⬇️ Descargando de *Instagram*...")
+	res, err := yosoJSON("/api/instagram", map[string]string{"url": link}, 120*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	result := jm(res)
+	media := ja(result["media"])
+	if len(media) == 0 {
+		c.reply("❌ No encontré foto ni video en ese enlace de Instagram.")
+		return
+	}
+	caption := "📸 " + firstText(jtext(result["title"]), "Instagram")
+	if user := jtext(result["username"]); user != "" {
+		caption += "\n👤 @" + user
+	}
+	var items []mediaItem
+	for _, entry := range media {
+		if len(items) >= 4 {
+			break
+		}
+		m := jm(entry)
+		u := jtext(m["url"])
+		if u == "" {
+			continue
+		}
+		data, err := fetchBytes(u, 50<<20)
+		if err != nil {
+			continue
+		}
+		items = append(items, mediaItem{
+			data:  data,
+			video: strings.EqualFold(jtext(m["type"]), "video"),
+			mime:  http.DetectContentType(data),
+		})
+	}
+	if len(items) == 0 {
+		c.reply("❌ Instagram devolvió contenido, pero no pude descargarlo.")
+		return
+	}
+	if err := c.sendMediaItems(items, caption); err != nil {
+		c.fail(err)
+	}
+}
+
+func (c *msgCtx) cmdFacebook() {
+	link, ok := c.needArg("facebook")
+	if !ok {
+		return
+	}
+	c.reply("⬇️ Descargando de *Facebook*...")
+	res, err := yosoJSON("/api/facebook", map[string]string{"url": link}, 120*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	result := jm(res)
+	links := jm(result["links"])
+	video := firstText(jtext(links["HD"]), jtext(links["SD"]))
+	if video == "" {
+		c.reply("❌ No encontré el video en ese enlace de Facebook.")
+		return
+	}
+	if err := c.sendVideoURL(video, "🎬 "+firstText(jtext(result["title"]), "Facebook")); err != nil {
+		c.fail(err)
+	}
+}
+
+func (c *msgCtx) cmdFbstalk() {
+	link, ok := c.needArg("fbstalk")
+	if !ok {
+		return
+	}
+	res, err := yosoJSON("/api/fbstalk", map[string]string{"url": link}, 90*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	r := jm(res)
+	lines := []string{"🔎 Facebook (" + firstText(jtext(r["type"]), "contenido") + ")"}
+	for _, key := range []string{"title", "name"} {
+		if v := jtext(r[key]); v != "" {
+			lines = append(lines, "📝 "+v)
+		}
+	}
+	author := jm(r["author"])
+	if name := jtext(author["name"]); name != "" {
+		lines = append(lines, "👤 "+name)
+		if u := jtext(author["url"]); u != "" {
+			lines = append(lines, "  🔗 "+u)
+		}
+	}
+	if user := jtext(r["username"]); user != "" {
+		lines = append(lines, "👤 @"+user)
+	}
+	stats := jm(r["stats"])
+	if likes := jtext(stats["likes"]); likes != "" {
+		lines = append(lines, "👍 "+likes+" me gusta")
+	}
+	if views := jtext(stats["views"]); views != "" {
+		lines = append(lines, "👀 "+views+" vistas")
+	}
+	if u := jtext(r["url"]); u != "" {
+		lines = append(lines, "🔗 "+u)
+	}
+	if len(lines) == 1 {
+		c.reply("❌ No encontré información en ese enlace.")
+		return
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3000))
+}
+
+func (c *msgCtx) cmdSpotify() {
+	q, ok := c.needArg("spotify")
+	if !ok {
+		return
+	}
+	res, err := yosoJSON("/api/spotifysearch", map[string]string{"q": q}, 120*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	tracks := ja(jm(res)["tracks"])
+	if len(tracks) == 0 {
+		c.reply("🔍 No encontré canciones de «" + clampText(q, 80) + "» en Spotify.")
+		return
+	}
+	lines := []string{"🎧 Spotify: " + q, ""}
+	for i, t := range tracks {
+		if i >= 5 {
+			break
+		}
+		track := jm(t)
+		var artists []string
+		for _, a := range ja(track["artists"]) {
+			if n := jtext(jm(a)["name"]); n != "" {
+				artists = append(artists, n)
+			}
+		}
+		ms := int(numf(track, "duration_ms"))
+		stamp := "?"
+		if ms > 0 {
+			stamp = fmt.Sprintf("%d:%02d", ms/60000, ms/1000%60)
+		}
+		lines = append(lines, fmt.Sprintf("• %s — %s (%s)", jtext(track["name"]), firstText(strings.Join(artists, ", "), "?"), stamp))
+		if u := jtext(track["url"]); u != "" {
+			lines = append(lines, "  🔗 "+u)
+		}
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
+}
+
+func (c *msgCtx) cmdSpotifyDL() {
+	link, ok := c.needArg("spotifydl")
+	if !ok {
+		return
+	}
+	c.reply("⬇️ Descargando de *Spotify*...")
+	res, err := yosoJSON("/api/spotifydl", map[string]string{"url": link}, 240*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	r := jm(res)
+	dl := jtext(r["dl"])
+	if dl == "" {
+		c.reply("❌ No pude descargar esa canción de Spotify.")
+		return
+	}
+	data, err := fetchBytes(dl, 60<<20)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	title := firstText(jtext(r["title"]), "Spotify")
+	if author := jtext(r["author"]); author != "" {
+		title = author + " - " + title
+	}
+	if err := c.sendAudioFile(data, dlInfo{title: title}); err != nil {
+		c.fail(err)
+	}
+}
+
+// ── MediaFire (se lee la página y se baja el enlace directo) ──
+
+var (
+	mfFileRe  = regexp.MustCompile(`<div class="filename">([^<]+)</div>`)
+	mfSizeRe  = regexp.MustCompile(`Download \(([^)]+)\)`)
+	mfHrefRes = []*regexp.Regexp{
+		regexp.MustCompile(`aria-label="Download file"[^>]*href="([^"]+)"`),
+		regexp.MustCompile(`id="downloadButton"[^>]*href="([^"]+)"`),
+		regexp.MustCompile(`href="(https?://download[^"]+)"`),
+		regexp.MustCompile(`href="(//download[^"]+)"`),
+	}
+)
+
+func (c *msgCtx) cmdMediafire() {
+	raw := strings.TrimSpace(c.args)
+	if raw == "" {
+		c.reply("Uso: " + c.app.findCommand("mediafire").usage)
+		return
+	}
+	link := strings.Fields(raw)[0]
+	if !strings.HasPrefix(strings.ToLower(link), "http") {
+		link = "https://" + strings.TrimLeft(link, "/")
+	}
+	if !strings.Contains(strings.ToLower(link), "mediafire.com/") {
+		c.reply("🔗 Mándame un enlace de MediaFire (mediafire.com/file/…).")
+		return
+	}
+	c.reply("⬇️ Leyendo MediaFire...")
+	status, page, _, err := doRequest(http.MethodGet, link, map[string]string{
+		"Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+	}, nil, 45*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if status != http.StatusOK || len(page) == 0 {
+		c.reply(fmt.Sprintf("❌ MediaFire respondió HTTP %d.", status))
+		return
+	}
+	html := string(page)
+	lower := strings.ToLower(html)
+	if strings.Contains(lower, "file has been removed") || strings.Contains(lower, "file is unavailable") ||
+		strings.Contains(lower, "file you are trying to download is no longer available") {
+		c.reply("❌ Ese archivo ya no está disponible en MediaFire.")
+		return
+	}
+	dl := ""
+	for _, re := range mfHrefRes {
+		if m := re.FindStringSubmatch(html); m != nil {
+			dl = m[1]
+			break
+		}
+	}
+	if dl == "" {
+		c.reply("❌ No encontré el enlace de descarga en esa página (¿es una carpeta o el archivo está bloqueado?).")
+		return
+	}
+	dl = htmlReplacer.Replace(dl)
+	if strings.HasPrefix(dl, "//") {
+		dl = "https:" + dl
+	}
+	name := "mediafire"
+	if m := mfFileRe.FindStringSubmatch(html); m != nil {
+		if n := strings.TrimSpace(htmlReplacer.Replace(m[1])); n != "" {
+			name = n
+		}
+	}
+	caption := "📦 " + name
+	if m := mfSizeRe.FindStringSubmatch(html); m != nil {
+		caption += "\n📏 " + m[1]
+	}
+
+	data, err := fetchBytes(dl, 50<<20)
+	if err != nil {
+		c.reply("❌ No pude descargar el archivo (¿pasa de 50 MB?). Enlace directo:\n" + dl)
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(name))
+	audio := map[string]bool{".mp3": true, ".m4a": true, ".ogg": true, ".opus": true, ".wav": true, ".flac": true, ".aac": true}[ext]
+	video := map[string]bool{".mp4": true, ".mkv": true, ".mov": true, ".webm": true, ".avi": true, ".m4v": true}[ext]
+	switch {
+	case audio:
+		err = c.sendAudioFile(data, dlInfo{title: name})
+	case video:
+		err = c.sendMediaItem(mediaItem{data: data, video: true, mime: "video/mp4", caption: caption})
+	default:
+		err = c.sendDocumentFile(data, name, caption, http.DetectContentType(data))
+	}
+	if err != nil {
+		c.fail(err)
+	}
+}
+
+// ── Captura de web y subida a servidores ──
+
+func (c *msgCtx) cmdCaptura() {
+	link, ok := c.needArg("captura")
+	if !ok {
+		return
+	}
+	if !strings.HasPrefix(strings.ToLower(link), "http") {
+		link = "https://" + link
+	}
+	c.reply("🖥 Tomando la captura...")
+	data, err := yosoBytes("/api/ssweb", map[string]string{"url": link}, 150*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if err := c.sendMediaItem(mediaItem{data: data, mime: http.DetectContentType(data), caption: "🖥 " + link}); err != nil {
+		c.fail(err)
+	}
+}
+
+func (c *msgCtx) cmdToURL() {
+	link, ok := c.needArg("tourl")
+	if !ok {
+		return
+	}
+	if !strings.HasPrefix(strings.ToLower(link), "http") {
+		c.reply("🔗 Mándame una URL completa que empiece por http:// o https://")
+		return
+	}
+	c.reply("☁️ Subiendo el archivo...")
+	res, err := yosoPost("/api/tourl", map[string]string{"url": link}, 240*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	results := ja(jm(res)["results"])
+	if len(results) == 0 {
+		c.reply("❌ Ningún servidor de subida aceptó ese archivo.")
+		return
+	}
+	lines := []string{"☁️ Enlaces del archivo:"}
+	for i, r := range results {
+		if i >= 5 {
+			break
+		}
+		item := jm(r)
+		lines = append(lines, "• "+firstText(jtext(item["host"]), "?")+": "+jtext(item["url"]))
+		if exp := jtext(item["expires"]); exp != "" {
+			lines = append(lines, "  ⏳ "+exp)
+		}
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3000))
+}
+
+func (c *msgCtx) cmdYTMusic() {
+	q, ok := c.needArg("ytmusic")
+	if !ok {
+		return
+	}
+	res, err := fetchJSONAny(buildURL("https://api.omegatech.app/api/download/play", map[string]string{
+		"action": "search", "query": q, "format": "mp3",
+	}), nil)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	root := jm(res)
+	if success, isBool := root["success"].(bool); isBool && !success {
+		c.reply("❌ YouTube Music: " + firstText(jtext(root["error"]), jtext(root["message"]), "no respondió"))
+		return
+	}
+	data := root
+	if inner := jm(root["data"]); len(inner) > 0 {
+		data = inner
+	}
+	lines := []string{"🎧 YouTube Music: " + q}
+	seen := map[string]bool{}
+	top := jm(data["topResult"])
+	if title := jtext(top["title"]); title != "" {
+		if id := jtext(top["videoId"]); id != "" {
+			seen[id] = true
+			lines = append(lines, "\n⭐ Mejor resultado: "+title+"\n   https://www.youtube.com/watch?v="+id)
+		}
+	}
+	shown := 0
+	for _, s := range ja(data["songs"]) {
+		if shown >= 8 {
+			break
+		}
+		song := jm(s)
+		title := jtext(song["title"])
+		id := jtext(song["videoId"])
+		if title == "" || (id != "" && seen[id]) {
+			continue
+		}
+		if id != "" {
+			seen[id] = true
+		}
+		shown++
+		line := fmt.Sprintf("%d. %s", shown, title)
+		if artist := jtext(song["artist"]); artist != "" {
+			line += " — " + artist
+		}
+		lines = append(lines, line)
+		if id != "" {
+			lines = append(lines, "   https://www.youtube.com/watch?v="+id)
+		}
+	}
+	if shown == 0 {
+		for i, a := range ja(data["albums"]) {
+			if i >= 5 {
+				break
+			}
+			album := jm(a)
+			if title := jtext(album["title"]); title != "" {
+				lines = append(lines, "💿 "+title+" — "+jtext(album["artist"]))
+			}
+		}
+	}
+	lines = append(lines, "", "Descarga una con .play <enlace>")
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
+}
+
+// ── YouTube sin yt-dlp: YOSOYYO /api/youtube/v2 y TubeAPI ──
+
+var (
+	ytLinkRe = regexp.MustCompile(`(?i)((?:https?://)?(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/\S+)`)
+	ytIDRe   = regexp.MustCompile(`(?:youtu\.be/|youtube\.com/(?:embed/|live/|shorts/|v/)|[?&]v=)([A-Za-z0-9_-]{11})`)
+	ytBareID = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+)
+
+func youtubeID(s string) string {
+	s = strings.TrimSpace(s)
+	if ytBareID.MatchString(s) {
+		return s
+	}
+	if m := ytIDRe.FindStringSubmatch(s); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+func qualityOf(item map[string]any) int {
+	m := regexp.MustCompile(`(\d{3,4})p?`).FindStringSubmatch(strings.ToLower(jtext(item["quality"])))
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
+}
+
+func (c *msgCtx) youtubeAPI(video bool, height int, arg string) {
+	link := ""
+	if m := ytLinkRe.FindString(arg); m != "" {
+		link = m
+		if !strings.HasPrefix(strings.ToLower(link), "http") {
+			link = "https://" + link
+		}
+	} else {
+		res, err := yosoJSON("/api/youtube", map[string]string{"q": arg}, 90*time.Second)
+		if err != nil {
+			c.reply("❌ Falta *yt-dlp* y la búsqueda por API falló: " + err.Error())
+			return
+		}
+		candidates := ja(res)
+		if len(candidates) == 0 {
+			candidates = []any{res}
+		}
+		for _, item := range candidates {
+			m := jm(item)
+			if u := firstText(jtext(m["videoUrl"]), jtext(m["url"])); u != "" {
+				link = u
+				break
+			}
+		}
+		if link == "" {
+			c.reply("🔍 No encontré ningún video para «" + clampText(arg, 80) + "».")
+			return
+		}
+	}
+
+	id := youtubeID(link)
+	if id == "" {
+		c.reply("❌ Ese enlace de YouTube no es válido.")
+		return
+	}
+	format := "mp3"
+	if video {
+		format = "mp4"
+	}
+	if height == 0 {
+		height = 480
+	}
+	c.reply("⬇️ Descargando de *YouTube* (" + strings.ToUpper(format) + ") sin yt-dlp...")
+
+	if res, err := yosoJSON("/api/youtube/v2", map[string]string{"url": link, "format": format}, 180*time.Second); err == nil {
+		if c.sendYosoMedia(res, video, height) {
+			return
+		}
+	}
+
+	url, title, duration, err := tubeapiMedia(id, format)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	data, err := fetchBytes(url, yosoMaxUpload)
+	if err != nil {
+		c.reply("❌ No pude descargar el archivo: " + err.Error())
+		return
+	}
+	info := dlInfo{title: title, duration: duration}
+	if video {
+		err = c.sendVideoFile(data, info)
+	} else {
+		err = c.sendAudioFile(data, info)
+	}
+	if err != nil {
+		c.fail(err)
+	}
+}
+
+func (c *msgCtx) sendYosoMedia(res any, video bool, height int) bool {
+	root := jm(res)
+	var picked []map[string]any
+	for _, r := range ja(root["results"]) {
+		item := jm(r)
+		if jtext(item["download"]) == "" {
+			continue
+		}
+		kind := strings.ToLower(jtext(item["type"]))
+		if video {
+			if kind != "video" {
+				continue
+			}
+		} else {
+			if kind != "audio" {
+				continue
+			}
+		}
+		picked = append(picked, item)
+	}
+	sort.SliceStable(picked, func(i, j int) bool { return qualityOf(picked[i]) < qualityOf(picked[j]) })
+	title := firstText(jtext(root["title"]), "YouTube")
+	duration := numf(root, "duration")
+	for i := len(picked) - 1; i >= 0; i-- {
+		item := picked[i]
+		quality := qualityOf(item)
+		if video && height > 0 && quality > height {
+			continue
+		}
+		if size, _ := strconv.ParseFloat(strings.Map(func(r rune) rune {
+			if r >= '0' && r <= '9' {
+				return r
+			}
+			return -1
+		}, jtext(item["fileSize"])), 64); size > float64(yosoMaxUpload) {
+			continue
+		}
+		data, err := fetchBytes(jtext(item["download"]), yosoMaxUpload)
+		if err != nil {
+			continue
+		}
+		info := dlInfo{title: title, duration: duration}
+		if video {
+			if err := c.sendVideoFile(data, info); err == nil {
+				return true
+			}
+		} else if err := c.sendAudioFile(data, info); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func tubeapiJSON(params map[string]string) (map[string]any, error) {
+	status, body, _, err := doRequest(http.MethodGet, buildURL(tubeAPIWorker, params), map[string]string{
+		"Accept":  "application/json",
+		"Referer": "https://tubeapi.org/",
+		"Origin":  "https://tubeapi.org",
+	}, nil, 45*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	var data map[string]any
+	if err := json.Unmarshal(body, &data); err != nil {
+		return nil, fmt.Errorf("TubeAPI respondió HTTP %d y no era JSON", status)
+	}
+	if status != http.StatusOK || jtext(data["status"]) == "fail" {
+		return nil, fmt.Errorf("TubeAPI falló (HTTP %d): %s", status,
+			firstText(jtext(data["message"]), jtext(data["error"])))
+	}
+	return data, nil
+}
+
+func tubeapiMedia(id, format string) (string, string, float64, error) {
+	init, err := tubeapiJSON(map[string]string{
+		"v": id, "f": format, "e": "i", "api_key": tubeAPIKey,
+		"_": strconv.FormatInt(time.Now().UnixMilli(), 10),
+	})
+	if err != nil {
+		return "", "", 0, err
+	}
+	statusURL := jtext(init["statusUrl"])
+	if statusURL == "" {
+		return "", "", 0, errors.New("TubeAPI no devolvió la URL de progreso")
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte(statusURL))
+	title := jtext(init["title"])
+	duration := numf(init, "duration")
+	for i := 0; i < 30; i++ {
+		time.Sleep(4 * time.Second)
+		data, err := tubeapiJSON(map[string]string{
+			"u": encoded, "e": "p", "api_key": tubeAPIKey,
+			"_": strconv.FormatInt(time.Now().UnixMilli(), 10),
+		})
+		if err != nil {
+			continue
+		}
+		if jtext(data["status"]) == "completed" && jtext(data["downloadUrl"]) != "" {
+			return jtext(data["downloadUrl"]), firstText(jtext(data["title"]), title), firstFloat(numf(data, "duration"), duration), nil
+		}
+	}
+	return "", "", 0, errors.New("TubeAPI tardó demasiado en convertir ese video")
+}
+
+func firstFloat(values ...float64) float64 {
+	for _, v := range values {
+		if v != 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+// ─────────────────────────── Comandos: IA ───────────────────────────
+
+func (c *msgCtx) aiQuota() bool {
+	if _, ok := c.app.aiTake(c.userKey); !ok {
+		c.reply(fmt.Sprintf("⏳ Llegaste al límite de *%d* usos de IA por hoy. Vuelve mañana.", aiDailyLimit))
+		return false
+	}
+	return true
+}
+
+func (c *msgCtx) cmdDeepSeek() {
+	prompt, ok := c.needArg("deepseek")
+	if !ok || !c.aiQuota() {
+		return
+	}
+	presence(c.client, c.chat, types.ChatPresenceComposing)
+	res, err := yosoJSON("/api/deepseek", map[string]string{"prompt": prompt}, 180*time.Second)
+	presence(c.client, c.chat, types.ChatPresencePaused)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	r := jm(res)
+	answer := firstText(jtext(r["answer"]), jtext(r["response"]))
+	if answer == "" {
+		c.reply("🤖 " + firstText(jtext(r["message"]), "La IA no devolvió respuesta."))
+		return
+	}
+	c.reply("🤖 " + clampText(answer, 5500))
+}
+
+const (
+	deepaiURL = "https://api.deepai.org/hacking_is_a_serious_crime"
+	deepaiUA  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+func deepaiKey() string {
+	n := int64(1e11) + rand.Int64N(int64(9e11))
+	sum := md5.Sum([]byte(deepaiUA + strconv.FormatInt(n, 10)))
+	return "tryit-" + strconv.FormatInt(n, 10) + "-" + hex.EncodeToString(sum[:])
+}
+
+func (c *msgCtx) cmdDeepAI() {
+	prompt, ok := c.needArg("deepai")
+	if !ok || !c.aiQuota() {
+		return
+	}
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	fields := map[string]string{
+		"chat_style":       "chat",
+		"language":         "es",
+		"chatHistory":      fmt.Sprintf(`[{"role":"user","content":%q}]`, prompt),
+		"model":            "standard",
+		"session_uuid":     fmt.Sprintf("%x", md5.Sum([]byte(prompt+time.Now().String()))),
+		"hacker_is_stinky": "very_stinky",
+	}
+	for k, v := range fields {
+		_ = w.WriteField(k, v)
+	}
+	_ = w.Close()
+
+	presence(c.client, c.chat, types.ChatPresenceComposing)
+	status, body, _, err := doRequest(http.MethodPost, deepaiURL, map[string]string{
+		"api-key":      deepaiKey(),
+		"User-Agent":   deepaiUA,
+		"Origin":       "https://deepai.org",
+		"Referer":      "https://deepai.org/chat",
+		"Content-Type": w.FormDataContentType(),
+		"Accept":       "text/plain,*/*",
+	}, buf.Bytes(), 120*time.Second)
+	presence(c.client, c.chat, types.ChatPresencePaused)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	text := strings.TrimSpace(string(body))
+	if status != http.StatusOK {
+		c.reply(fmt.Sprintf("❌ DeepAI respondió HTTP %d. %s", status, clampText(text, 200)))
+		return
+	}
+	if text == "" {
+		c.reply("🌀 DeepAI no devolvió ninguna respuesta.")
+		return
+	}
+	c.reply("🌀 " + clampText(text, 5500))
+}
+
+var humanizeTones = map[string]string{
+	"estandar": "standard", "estándar": "standard", "simple": "simple", "fluido": "flowing",
+	"informal": "informal", "formal": "formal", "academico": "academic", "académico": "academic",
+	"expandir": "expand", "acortar": "shorten", "libre": "free",
+}
+
+func (c *msgCtx) cmdHumanizar() {
+	raw, ok := c.needArg("humanizar")
+	if !ok {
+		return
+	}
+	style := "standard"
+	text := raw
+	if parts := strings.SplitN(raw, " ", 2); len(parts) == 2 {
+		if st, found := humanizeTones[strings.ToLower(parts[0])]; found {
+			style = st
+			text = parts[1]
+		}
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		c.reply("✍️ Escríbeme el texto que quieres humanizar.")
+		return
+	}
+	if len(text) > 4000 {
+		c.reply("✍️ El texto es muy largo; mándame menos de 4000 caracteres.")
+		return
+	}
+	payload := map[string]any{
+		"test_allultra": nil, "text": text, "trialNumber": 0, "alg": 0,
+		"sessionId": fmt.Sprintf("%x", time.Now().UnixNano())[:26], "keywords": []string{},
+		"style": style, "isLogged": false, "ultra": false, "mode": "balanced",
+		"isSample": false, "visibleWords": 200,
+	}
+	body, _ := json.Marshal(payload)
+	last := ""
+	for attempt := 0; attempt < 3; attempt++ {
+		status, data, _, err := doRequest(http.MethodPost, "https://www.humanizeai.pro/api/process", map[string]string{
+			"Content-Type": "application/json",
+			"Origin":       "https://www.humanizeai.pro",
+			"Referer":      "https://www.humanizeai.pro/",
+			"Accept":       "application/json",
+		}, body, 60*time.Second)
+		if err != nil {
+			last = err.Error()
+			time.Sleep(time.Duration(attempt+1) * 1500 * time.Millisecond)
+			continue
+		}
+		if status == http.StatusOK {
+			var parsed map[string]any
+			if json.Unmarshal(data, &parsed) != nil {
+				c.reply("❌ HumanizeAI devolvió algo que no es JSON.")
+				return
+			}
+			results := ja(parsed["result"])
+			if len(results) > 0 {
+				out := strings.TrimSpace(jtext(jm(results[len(results)-1])["text"]))
+				if out != "" {
+					c.reply("✍️ Texto humanizado:\n\n" + clampText(out, 5500))
+					return
+				}
+			}
+			c.reply("❌ HumanizeAI no devolvió ningún texto.")
+			return
+		}
+		last = fmt.Sprintf("HTTP %d", status)
+		time.Sleep(time.Duration(attempt+1) * 1500 * time.Millisecond)
+	}
+	c.reply("❌ HumanizeAI no respondió bien (" + last + ").")
+}
+
+func (c *msgCtx) cmdTTS() {
+	text, ok := c.needArg("tts")
+	if !ok {
+		return
+	}
+	if len(text) > 500 {
+		c.reply("🔊 El texto es muy largo; mándame menos de 500 caracteres.")
+		return
+	}
+	c.reply("🔊 Generando la voz...")
+	data, err := yosoBytes("/api/tts", map[string]string{"text": text, "lang": "es"}, 150*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if err := c.sendAudioFile(data, dlInfo{title: clampText(text, 60)}); err != nil {
+		c.fail(err)
+	}
+}
+
+func (c *msgCtx) cmdBrat() {
+	text, ok := c.needArg("brat")
+	if !ok {
+		return
+	}
+	data, err := yosoBytes("/api/brat", map[string]string{"text": text, "color": "verde"}, 120*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if err := c.sendMediaItem(mediaItem{data: data, mime: http.DetectContentType(data), caption: clampText(text, 200)}); err != nil {
+		c.fail(err)
+	}
+}
+
+func (c *msgCtx) cmdBratVid() {
+	text, ok := c.needArg("bratvid")
+	if !ok {
+		return
+	}
+	c.reply("🎬 Generando el video...")
+	data, err := yosoBytes("/api/bratvid", map[string]string{"text": text, "theme": "white", "format": "mp4"}, 240*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if err := c.sendMediaItem(mediaItem{data: data, video: true, mime: "video/mp4", caption: clampText(text, 200)}); err != nil {
+		c.fail(err)
+	}
+}
+
+func (c *msgCtx) cmdBanner() {
+	text, ok := c.needArg("banner")
+	if !ok {
+		return
+	}
+	params := map[string]string{
+		"width": "1000", "height": "500",
+		"backgroundUrl": "https://picsum.photos/1000/500",
+		"profileUrl":    "https://ui-avatars.com/api/?size=200&name=" + url.QueryEscape(text),
+		"profileSize":   "200", "profileX": "500", "profileY": "200",
+		"text1": text, "text1X": "500", "text1Y": "350",
+	}
+	c.reply("🖼 Generando el banner...")
+	data, err := yosoBytes("/api/image/welcome-banner", params, 180*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if err := c.sendMediaItem(mediaItem{data: data, mime: http.DetectContentType(data), caption: "🖼 Tu banner"}); err != nil {
+		c.fail(err)
+	}
+}
+
+func (c *msgCtx) cmdCumple() {
+	parts := strings.Fields(strings.TrimSpace(c.args))
+	if len(parts) < 3 {
+		c.reply("Uso: " + c.app.findCommand("cumple").usage + "\nEjemplo: .cumple Juan 25 10/08/2026")
+		return
+	}
+	name, age, date := parts[0], parts[1], parts[2]
+	if _, err := strconv.Atoi(age); err != nil {
+		c.reply("🎂 La edad tiene que ser un número, ej. 25.")
+		return
+	}
+	data, err := yosoBytes("/api/birthday", map[string]string{"name": name, "age": age, "date": date}, 180*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	caption := fmt.Sprintf("🎂 %s, %s años", name, age)
+	if err := c.sendMediaItem(mediaItem{data: data, mime: http.DetectContentType(data), caption: caption}); err != nil {
+		c.fail(err)
+	}
+}
+
+func (c *msgCtx) cmdNivel() {
+	parts := strings.Fields(strings.TrimSpace(c.args))
+	if len(parts) < 4 {
+		c.reply("Uso: " + c.app.findCommand("nivel").usage + "\nEjemplo: .nivel Andrés 50 7500 10000")
+		return
+	}
+	n := len(parts)
+	name := strings.Join(parts[:n-3], " ")
+	level, xp, maxXP := parts[n-3], parts[n-2], parts[n-1]
+	for _, v := range []string{level, xp, maxXP} {
+		if _, err := strconv.Atoi(v); err != nil {
+			c.reply("🏅 Nivel, XP y XP máximo tienen que ser números.")
+			return
+		}
+	}
+	data, err := yosoBytes("/api/levelcard", map[string]string{"name": name, "level": level, "xp": xp, "maxXp": maxXP}, 180*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	caption := fmt.Sprintf("🏅 %s · nivel %s", name, level)
+	if err := c.sendMediaItem(mediaItem{data: data, mime: http.DetectContentType(data), caption: caption}); err != nil {
+		c.fail(err)
+	}
+}
+
+func (c *msgCtx) cmdAPIStatus() {
+	res, err := yosoJSON("/api/auth/status", nil, 60*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	r := jm(res)
+	system := jm(r["system"])
+	user := jm(r["user_data"])
+	online := "no"
+	if b, _ := system["online"].(bool); b {
+		online = "sí"
+	}
+	c.reply(fmt.Sprintf("🧩 %s — %s\n🟢 En línea: %s\n👤 Usuario: %s\n📊 Peticiones: %s/%s\n✅ Quedan: %s",
+		firstText(jtext(r["api_name"]), "YOSOYYO API"), firstText(jtext(r["creator"]), "?"), online,
+		firstText(jtext(user["username"]), "?"), jtext(user["daily_requests_used"]),
+		jtext(user["daily_limit"]), jtext(user["remaining_requests"])))
+}
+
+// ─────────────────────────── Comandos: consultas ───────────────────────────
+
+func geocodeCity(name string) (float64, float64, string, error) {
+	var geo geoResult
+	u := "https://geocoding-api.open-meteo.com/v1/search?count=1&language=es&format=json&name=" + url.QueryEscape(name)
+	if err := httpGetJSON(u, &geo); err != nil {
+		return 0, 0, "", err
+	}
+	if len(geo.Results) == 0 {
+		return 0, 0, "", errors.New("no encontré la ciudad «" + name + "»")
+	}
+	g := geo.Results[0]
+	place := g.Name
+	if g.Country != "" {
+		place += ", " + g.Country
+	}
+	return g.Latitude, g.Longitude, place, nil
+}
+
+func (c *msgCtx) cmdCripto() {
+	q, ok := c.needArg("cripto")
+	if !ok {
+		return
+	}
+	search, err := getMap("https://api.coingecko.com/api/v3/search?query=" + url.QueryEscape(q))
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	coins := ja(search["coins"])
+	if len(coins) == 0 {
+		c.reply("🪙 No encontré la criptomoneda «" + clampText(q, 60) + "».")
+		return
+	}
+	coin := jm(coins[0])
+	id := jtext(coin["id"])
+	prices, err := getMap("https://api.coingecko.com/api/v3/simple/price?ids=" + url.QueryEscape(id) +
+		"&vs_currencies=usd,eur&include_24hr_change=true&include_last_updated_at=true")
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	data := jm(prices[id])
+	if len(data) == 0 {
+		c.reply("🪙 CoinGecko no devolvió el precio ahora mismo.")
+		return
+	}
+	change := numf(data, "usd_24h_change")
+	arrow := "📈"
+	if change < 0 {
+		arrow = "📉"
+	}
+	stamp := ""
+	if ts := numf(data, "last_updated_at"); ts > 0 {
+		stamp = time.Unix(int64(ts), 0).UTC().Format("02/01 15:04 UTC")
+	}
+	c.reply(fmt.Sprintf("🪙 %s (%s)\n💵 $%.2f\n💶 €%.2f\n%s 24 h: %+.2f%%\n🕒 %s",
+		jtext(coin["name"]), strings.ToUpper(jtext(coin["symbol"])), numf(data, "usd"), numf(data, "eur"), arrow, change, stamp))
+}
+
+func (c *msgCtx) cmdDivisa() {
+	args := strings.Fields(strings.TrimSpace(c.args))
+	if len(args) < 2 {
+		c.reply("Uso: " + c.app.findCommand("divisa").usage + "\nEjemplo: .divisa 100 USD EUR")
+		return
+	}
+	amount := 1.0
+	if f, err := strconv.ParseFloat(strings.ReplaceAll(args[0], ",", "."), 64); err == nil {
+		amount = f
+		args = args[1:]
+	}
+	if len(args) < 2 {
+		c.reply("💱 Me faltan las monedas: .divisa 100 USD EUR")
+		return
+	}
+	source, target := strings.ToUpper(args[0]), strings.ToUpper(args[1])
+	data, err := getMap("https://open.er-api.com/v6/latest/" + url.QueryEscape(source))
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if jtext(data["result"]) != "success" {
+		c.reply("💱 No conozco la moneda «" + source + "». Usa códigos como USD, EUR, COP…")
+		return
+	}
+	rates := jm(data["rates"])
+	rate, exists := rates[target].(float64)
+	if !exists {
+		c.reply("💱 No conozco la moneda «" + target + "». Usa códigos como USD, EUR, COP…")
+		return
+	}
+	c.reply(fmt.Sprintf("💱 %.2f %s = %.2f %s\n1 %s = %.4f %s\nActualizado: %s",
+		amount, source, amount*rate, target, source, rate, target, jtext(data["time_last_update_utc"])))
+}
+
+func (c *msgCtx) cmdSismos() {
+	data, err := getMap("https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_day.geojson")
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	features := ja(data["features"])
+	if len(features) == 0 {
+		c.reply("🌎 No hay sismos de magnitud 2.5 o más en las últimas 24 horas.")
+		return
+	}
+	sort.SliceStable(features, func(i, j int) bool {
+		return numf(jm(jm(features[i])["properties"]), "mag") < numf(jm(jm(features[j])["properties"]), "mag")
+	})
+	lines := []string{"🌎 Sismos más fuertes (24 h, magnitud 2.5+):"}
+	for i, f := range features {
+		if i >= 5 {
+			break
+		}
+		props := jm(jm(f)["properties"])
+		stamp := "?"
+		if ms := numf(props, "time"); ms > 0 {
+			stamp = time.UnixMilli(int64(ms)).UTC().Format("02/01 15:04 UTC")
+		}
+		lines = append(lines, fmt.Sprintf("• M%.1f — %s\n  %s", numf(props, "mag"), firstText(jtext(props["place"]), "sin lugar"), stamp))
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3000))
+}
+
+func (c *msgCtx) cmdPokemon() {
+	name, ok := c.needArg("pokemon")
+	if !ok {
+		return
+	}
+	clean := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(name), " ", "-"))
+	data, err := getMap("https://pokeapi.co/api/v2/pokemon/" + url.PathEscape(clean))
+	if err != nil || len(data) == 0 {
+		c.reply("⚡ No encontré el Pokémon «" + clampText(name, 40) + "». Revisa cómo se escribe.")
+		return
+	}
+	var types []string
+	for _, t := range ja(data["types"]) {
+		if n := jtext(jm(jm(t)["type"])["name"]); n != "" {
+			types = append(types, n)
+		}
+	}
+	stats := map[string]int{}
+	for _, s := range ja(data["stats"]) {
+		entry := jm(s)
+		stats[jtext(jm(entry["stat"])["name"])] = int(numf(entry, "base_stat"))
+	}
+	lines := fmt.Sprintf("⚡ #%s %s\n🧬 Tipo: %s\n📏 %.1f m  •  ⚖️ %.1f kg\n❤️ PS %d  •  ⚔️ ATQ %d  •  🛡 DEF %d  •  💨 VEL %d",
+		jtext(data["id"]), titleCase(strings.ReplaceAll(jtext(data["name"]), "-", " ")),
+		firstText(strings.Join(types, ", "), "?"), numf(data, "height")/10, numf(data, "weight")/10,
+		stats["hp"], stats["attack"], stats["defense"], stats["speed"])
+	sprites := jm(data["sprites"])
+	art := jm(jm(sprites["other"])["official-artwork"])
+	image := firstText(jtext(art["front_default"]), jtext(sprites["front_default"]))
+	if image != "" {
+		if err := c.sendImageURL(image, clampText(lines, 900)); err == nil {
+			return
+		}
+	}
+	c.reply(lines)
+}
+
+func (c *msgCtx) cmdGithub() {
+	user, ok := c.needArg("github")
+	if !ok {
+		return
+	}
+	data, err := getMap("https://api.github.com/users/" + url.PathEscape(strings.TrimSpace(user)))
+	if err != nil || jtext(data["login"]) == "" {
+		c.reply("🐙 No encontré el usuario «" + clampText(user, 40) + "» en GitHub.")
+		return
+	}
+	login := jtext(data["login"])
+	lines := []string{fmt.Sprintf("🐙 %s (@%s)", firstText(jtext(data["name"]), login), login)}
+	if bio := jtext(data["bio"]); bio != "" {
+		lines = append(lines, "📝 "+bio)
+	}
+	lines = append(lines, fmt.Sprintf("📦 %s repos  •  👥 %s seguidores  •  ➡️ %s siguiendo",
+		jtext(data["public_repos"]), jtext(data["followers"]), jtext(data["following"])))
+	if loc := jtext(data["location"]); loc != "" {
+		lines = append(lines, "📍 "+loc)
+	}
+	if created := jtext(data["created_at"]); len(created) >= 10 {
+		lines = append(lines, "📅 En GitHub desde "+created[:10])
+	}
+	if repos, err := fetchJSONAny("https://api.github.com/users/"+url.PathEscape(login)+"/repos?sort=updated&per_page=3", nil); err == nil {
+		if list := ja(repos); len(list) > 0 {
+			lines = append(lines, "\n🕒 Repos actualizados:")
+			for i, r := range list {
+				if i >= 3 {
+					break
+				}
+				repo := jm(r)
+				lines = append(lines, fmt.Sprintf("• %s ⭐%s\n  %s", jtext(repo["name"]), jtext(repo["stargazers_count"]), jtext(repo["html_url"])))
+			}
+		}
+	}
+	lines = append(lines, "\n🔗 "+jtext(data["html_url"]))
+	c.reply(clampText(strings.Join(lines, "\n"), 3000))
+}
+
+func (c *msgCtx) cmdIP() {
+	q := strings.TrimSpace(c.args)
+	q = strings.TrimPrefix(strings.TrimPrefix(q, "https://"), "http://")
+	q = strings.Trim(q, "/")
+	u := "http://ip-api.com/json/" + url.PathEscape(q) + "?fields=status,message,country,regionName,city,isp,org,as,query,timezone,lat,lon&lang=es"
+	data, err := getMap(u)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if jtext(data["status"]) != "success" {
+		c.reply("🌐 No pude consultar esa IP: " + firstText(jtext(data["message"]), "dirección no válida"))
+		return
+	}
+	place := strings.Join(nonEmpty(jtext(data["city"]), jtext(data["regionName"]), jtext(data["country"])), ", ")
+	lines := []string{"🌐 IP: " + jtext(data["query"]), "📍 " + place,
+		"🏢 " + firstText(jtext(data["isp"]), jtext(data["org"]), "?"),
+		"🕒 Zona horaria: " + jtext(data["timezone"])}
+	if as := jtext(data["as"]); as != "" {
+		lines = append(lines, "🔗 "+as)
+	}
+	if lat, exists := data["lat"].(float64); exists {
+		lines = append(lines, fmt.Sprintf("🗺 https://www.openstreetmap.org/?mlat=%.4f&mlon=%.4f", lat, numf(data, "lon")))
+	}
+	c.reply(strings.Join(lines, "\n"))
+}
+
+func nonEmpty(values ...string) []string {
+	var out []string
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func (c *msgCtx) cmdDNS() {
+	args := strings.Fields(strings.TrimSpace(c.args))
+	if len(args) == 0 {
+		c.reply("Uso: " + c.app.findCommand("dns").usage + "\nEjemplo: .dns github.com MX")
+		return
+	}
+	domain := args[0]
+	record := "A"
+	if len(args) > 1 {
+		record = strings.ToUpper(args[1])
+	}
+	valid := map[string]bool{"A": true, "AAAA": true, "MX": true, "TXT": true, "NS": true, "CNAME": true, "SOA": true, "PTR": true, "SRV": true, "CAA": true}
+	if !valid[record] {
+		c.reply("🧭 Tipo no soportado. Usa: A, AAAA, MX, TXT, NS, CNAME, SOA, PTR, SRV o CAA.")
+		return
+	}
+	data, err := getMap("https://dns.google/resolve?name=" + url.QueryEscape(domain) + "&type=" + record)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	statusNames := map[float64]string{0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 5: "REFUSED"}
+	status := firstText(statusNames[numf(data, "Status")], fmt.Sprintf("error %s", jtext(data["Status"])))
+	lines := []string{"🧭 " + domain + " — registro " + record, "Estado: " + status}
+	answers := ja(data["Answer"])
+	if len(answers) == 0 {
+		lines = append(lines, "Sin registros de ese tipo.")
+	}
+	for i, a := range answers {
+		if i >= 12 {
+			break
+		}
+		entry := jm(a)
+		lines = append(lines, fmt.Sprintf("• %s  (TTL %s)", jtext(entry["data"]), jtext(entry["TTL"])))
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3000))
+}
+
+func cleanDomain(value string) string {
+	d := strings.ToLower(strings.TrimSpace(value))
+	if i := strings.Index(d, "://"); i >= 0 {
+		d = d[i+3:]
+	}
+	d = strings.Split(d, "/")[0]
+	if i := strings.LastIndex(d, "@"); i >= 0 {
+		d = d[i+1:]
+	}
+	d = strings.Split(d, ":")[0]
+	return strings.TrimPrefix(d, "www.")
+}
+
+func (c *msgCtx) cmdWhois() {
+	domain, ok := c.needArg("whois")
+	if !ok {
+		return
+	}
+	domain = cleanDomain(domain)
+	data, err := getMap("https://rdap.org/domain/" + url.PathEscape(domain))
+	if err != nil || (jtext(data["ldhName"]) == "" && jtext(data["handle"]) == "") {
+		c.reply("🔎 No hay datos RDAP para «" + clampText(domain, 60) + "». Prueba con el dominio sin http ni rutas.")
+		return
+	}
+	lines := []string{"🔎 " + firstText(jtext(data["ldhName"]), domain)}
+	events := map[string]string{}
+	for _, e := range ja(data["events"]) {
+		entry := jm(e)
+		stamp := jtext(entry["eventDate"])
+		if len(stamp) > 10 {
+			stamp = stamp[:10]
+		}
+		events[jtext(entry["eventAction"])] = stamp
+	}
+	for _, pair := range [][2]string{{"Creado", "registration"}, {"Caduca", "expiration"}, {"Actualizado", "last changed"}} {
+		if v := events[pair[1]]; v != "" {
+			lines = append(lines, "📅 "+pair[0]+": "+v)
+		}
+	}
+	var servers []string
+	for _, n := range ja(data["nameservers"]) {
+		if s := strings.ToLower(jtext(jm(n)["ldhName"])); s != "" {
+			servers = append(servers, s)
+		}
+	}
+	if len(servers) > 0 {
+		if len(servers) > 6 {
+			servers = servers[:6]
+		}
+		lines = append(lines, "🌐 Nameservers: "+strings.Join(servers, ", "))
+	}
+	if statuses := strList(data["status"]); len(statuses) > 0 {
+		if len(statuses) > 4 {
+			statuses = statuses[:4]
+		}
+		lines = append(lines, "⚙️ Estado: "+strings.Join(statuses, ", "))
+	}
+	lines = append(lines, "🔗 https://rdap.org/domain/"+domain)
+	c.reply(clampText(strings.Join(lines, "\n"), 3000))
+}
+
+func (c *msgCtx) cmdNASA() {
+	topic := strings.TrimSpace(c.args)
+	if topic != "" {
+		data, err := getMap(buildURL("https://images-api.nasa.gov/search", map[string]string{"q": topic, "media_type": "image", "page_size": "3"}))
+		if err != nil {
+			c.fail(err)
+			return
+		}
+		items := ja(jm(jm(data["collection"])["items"]))
+		if len(items) == 0 {
+			c.reply("🚀 La NASA no tiene imágenes de «" + clampText(topic, 60) + "».")
+			return
+		}
+		lines := []string{"🚀 NASA — imágenes de «" + topic + "»", ""}
+		image := ""
+		for i, it := range items {
+			if i >= 3 {
+				break
+			}
+			entry := jm(it)
+			info := jm(ja(entry["data"])[0])
+			lines = append(lines, fmt.Sprintf("• %s (%s)", firstText(jtext(info["title"]), "Sin título"), firstN(jtext(info["date_created"]), 10)))
+			if id := jtext(info["nasa_id"]); id != "" {
+				lines = append(lines, "  https://images.nasa.gov/details/"+id)
+			}
+			if image == "" {
+				if links := ja(entry["links"]); len(links) > 0 {
+					image = jtext(jm(links[0])["href"])
+				}
+			}
+		}
+		c.sendWithOptionalImage(strings.Join(lines, "\n"), image)
+		return
+	}
+
+	day := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	data, err := getMap(buildURL("https://api.nasa.gov/planetary/apod", map[string]string{"api_key": "DEMO_KEY", "date": day}))
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if jtext(data["media_type"]) != "image" {
+		c.reply("🚀 Hoy la NASA publicó un video. Prueba `.nasa <tema>` para ver imágenes.")
+		return
+	}
+	lines := []string{fmt.Sprintf("🚀 %s (%s)", jtext(data["title"]), jtext(data["date"])), "", clampText(strings.TrimSpace(jtext(data["explanation"])), 900)}
+	if cr := jtext(data["copyright"]); cr != "" {
+		lines = append(lines, "\n📸 "+cr)
+	}
+	if link := firstText(jtext(data["hdurl"]), jtext(data["url"])); link != "" {
+		lines = append(lines, "\n🔗 "+link)
+	}
+	c.sendWithOptionalImage(strings.Join(lines, "\n"), jtext(data["url"]))
+}
+
+func firstN(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+func (c *msgCtx) sendWithOptionalImage(text, image string) {
+	if image != "" {
+		if err := c.sendImageURL(image, clampText(text, 900)); err == nil {
+			return
+		}
+	}
+	c.reply(clampText(text, 4000))
+}
+
+func (c *msgCtx) cmdReceta() { c.cook(true) }
+
+func (c *msgCtx) cmdTrago() { c.cook(false) }
+
+func (c *msgCtx) cook(meal bool) {
+	q := strings.TrimSpace(c.args)
+	base, listKey, nameKey, category, area := "https://www.themealdb.com/api/json/v1/1", "meals", "strMeal", "strCategory", "strArea"
+	if !meal {
+		base, listKey, nameKey, category, area = "https://www.thecocktaildb.com/api/json/v1/1", "drinks", "strDrink", "strCategory", "strAlcoholic"
+	}
+	u := base + "/random.php"
+	if q != "" {
+		u = base + "/search.php?s=" + url.QueryEscape(q)
+	}
+	data, err := getMap(u)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	items := ja(data[listKey])
+	if len(items) == 0 {
+		c.reply("🍽 No encontré «" + clampText(q, 40) + "». Prueba con un plato o ingrediente en inglés (chicken, rice, pasta…).")
+		return
+	}
+	item := jm(items[0])
+	var ingredients []string
+	for i := 1; i <= 20; i++ {
+		name := strings.TrimSpace(jtext(item[fmt.Sprintf("strIngredient%d", i)]))
+		measure := strings.TrimSpace(jtext(item[fmt.Sprintf("strMeasure%d", i)]))
+		if name != "" {
+			ingredients = append(ingredients, strings.TrimSpace(measure+" "+name))
+		}
+	}
+	if len(ingredients) > 15 {
+		ingredients = ingredients[:15]
+	}
+	emoji := "🍲"
+	if !meal {
+		emoji = "🍹"
+	}
+	lines := []string{emoji + " " + jtext(item[nameKey]),
+		"🏷 " + firstText(jtext(item[category]), "?") + "  •  🌎 " + firstText(jtext(item[area]), "?"),
+		"", "🧺 Ingredientes:"}
+	for _, ing := range ingredients {
+		lines = append(lines, "• "+ing)
+	}
+	lines = append(lines, "", "👩‍🍳 Preparación:", clampText(strings.TrimSpace(jtext(item["strInstructions"])), 1200))
+	if src := firstText(jtext(item["strSource"]), jtext(item["strYoutube"])); src != "" {
+		lines = append(lines, "\n🔗 "+src)
+	}
+	c.sendWithOptionalImage(strings.Join(lines, "\n"), jtext(item[nameKey+"Thumb"]))
+}
+
+func (c *msgCtx) cmdSerie() {
+	title, ok := c.needArg("serie")
+	if !ok {
+		return
+	}
+	res, err := fetchJSONAny("https://api.tvmaze.com/search/shows?q="+url.QueryEscape(title), nil)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	list := ja(res)
+	if len(list) == 0 {
+		c.reply("📺 No encontré la serie «" + clampText(title, 60) + "».")
+		return
+	}
+	show := jm(jm(list[0])["show"])
+	network := firstText(jtext(jm(show["network"])["name"]), jtext(jm(show["webChannel"])["name"]), "?")
+	rating := numf(jm(show["rating"]), "average")
+	lines := []string{"📺 " + jtext(show["name"]),
+		"🏷 " + firstText(strings.Join(strList(show["genres"]), ", "), "sin género") + "  •  📡 " + network,
+		fmt.Sprintf("📅 %s → %s  •  ⭐ %.1f/10", firstText(jtext(show["premiered"]), "?"), firstText(jtext(show["ended"]), "en emisión"), rating),
+		"📆 Estado: " + firstText(jtext(show["status"]), "?"),
+		"", clampText(stripTags(jtext(show["summary"])), 900),
+		"\n🔗 " + jtext(show["url"])}
+	c.sendWithOptionalImage(strings.Join(lines, "\n"), jtext(jm(show["image"])["medium"]))
+}
+
+func stripTags(s string) string {
+	return strings.TrimSpace(htmlReplacer.Replace(regexp.MustCompile(`<[^>]*>`).ReplaceAllString(s, "")))
+}
+
+const anilistQuery = `query ($search: String) {
+  Media(search: $search, type: ANIME) {
+    title { romaji english }
+    format status episodes averageScore genres
+    description(asHtml: false)
+    siteUrl
+    coverImage { large }
+  }
+}`
+
+func (c *msgCtx) cmdAnime() {
+	title, ok := c.needArg("anime")
+	if !ok {
+		return
+	}
+	body, _ := json.Marshal(map[string]any{"query": anilistQuery, "variables": map[string]string{"search": title}})
+	status, data, _, err := doRequest(http.MethodPost, "https://graphql.anilist.co", map[string]string{
+		"Content-Type": "application/json", "Accept": "application/json",
+	}, body, 60*time.Second)
+	if err != nil || status != http.StatusOK {
+		c.reply("🍥 No pude consultar AniList ahora mismo.")
+		return
+	}
+	var parsed map[string]any
+	if json.Unmarshal(data, &parsed) != nil {
+		c.reply("🍥 AniList devolvió una respuesta inesperada.")
+		return
+	}
+	media := jm(jm(parsed["data"])["Media"])
+	if len(media) == 0 {
+		c.reply("🍥 No encontré el anime «" + clampText(title, 60) + "».")
+		return
+	}
+	names := jm(media["title"])
+	heading := firstText(jtext(names["romaji"]), title)
+	if en := jtext(names["english"]); en != "" {
+		heading += " (" + en + ")"
+	}
+	lines := []string{"🍥 " + heading,
+		fmt.Sprintf("📺 %s  •  📆 %s  •  🎞 %s episodios", firstText(jtext(media["format"]), "?"), firstText(jtext(media["status"]), "?"), jtext(media["episodes"])),
+		fmt.Sprintf("⭐ %s/100  •  🏷 %s", jtext(media["averageScore"]), firstText(strings.Join(strList(media["genres"]), ", "), "?")),
+		"", clampText(jtext(media["description"]), 900),
+		"\n🔗 " + jtext(media["siteUrl"])}
+	c.sendWithOptionalImage(strings.Join(lines, "\n"), jtext(jm(media["coverImage"])["large"]))
+}
+
+func (c *msgCtx) cmdLibro() {
+	title, ok := c.needArg("libro")
+	if !ok {
+		return
+	}
+	data, err := getMap("https://openlibrary.org/search.json?limit=1&q=" + url.QueryEscape(title))
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	docs := ja(data["docs"])
+	if len(docs) == 0 {
+		c.reply("📖 No encontré el libro «" + clampText(title, 60) + "» en Open Library.")
+		return
+	}
+	book := jm(docs[0])
+	authors := strings.Join(strList(book["author_name"]), ", ")
+	lines := []string{"📖 " + jtext(book["title"]), "✍️ " + firstText(authors, "autor desconocido"),
+		fmt.Sprintf("📅 %s  •  📄 %s páginas", firstText(jtext(book["first_publish_year"]), "?"), firstText(jtext(book["number_of_pages_median"]), "?")),
+		"\n🔗 https://openlibrary.org" + jtext(book["key"])}
+	cover := ""
+	if id := jtext(book["cover_i"]); id != "" {
+		cover = "https://covers.openlibrary.org/b/id/" + id + "-L.jpg"
+	}
+	c.sendWithOptionalImage(strings.Join(lines, "\n"), cover)
+}
+
+func (c *msgCtx) cmdAire() {
+	city, ok := c.needArg("aire")
+	if !ok {
+		return
+	}
+	lat, lon, place, err := geocodeCity(city)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	u := fmt.Sprintf("https://air-quality-api.open-meteo.com/v1/air-quality?latitude=%.4f&longitude=%.4f&current=pm2_5,pm10,ozone,nitrogen_dioxide,european_aqi,us_aqi&timezone=auto", lat, lon)
+	data, err := getMap(u)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	cur := jm(data["current"])
+	if len(cur) == 0 {
+		c.reply("🌬 No hay datos de calidad del aire para «" + clampText(city, 40) + "».")
+		return
+	}
+	aqi := numf(cur, "european_aqi")
+	label := "peligrosa ⚫"
+	switch {
+	case aqi <= 20:
+		label = "buena 🟢"
+	case aqi <= 40:
+		label = "aceptable 🟡"
+	case aqi <= 60:
+		label = "moderada 🟠"
+	case aqi <= 80:
+		label = "mala 🔴"
+	case aqi <= 100:
+		label = "muy mala 🟣"
+	}
+	c.reply(fmt.Sprintf("🌬 Calidad del aire en %s\n🇪🇺 Índice europeo: %s — %s\n🇺🇸 Índice de EE. UU.: %s\n😷 PM2.5: %s µg/m³  •  PM10: %s µg/m³\n🧪 Ozono: %s µg/m³  •  NO₂: %s µg/m³\n🕒 Medido: %s",
+		place, jtext(cur["european_aqi"]), label, jtext(cur["us_aqi"]), jtext(cur["pm2_5"]), jtext(cur["pm10"]), jtext(cur["ozone"]), jtext(cur["nitrogen_dioxide"]), jtext(cur["time"])))
+}
+
+func (c *msgCtx) cmdPais() {
+	name, ok := c.needArg("pais")
+	if !ok {
+		return
+	}
+	var rows []any
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		res, err := fetchJSONAny("https://countriesnow.space/api/v0.1/countries/info?returns=capital,currency,flag", nil)
+		if err == nil {
+			rows = ja(jm(res)["data"])
+			if len(rows) > 0 {
+				lastErr = nil
+				break
+			}
+			err = errors.New("la lista de países llegó vacía")
+		}
+		lastErr = err
+		time.Sleep(time.Duration(attempt+1) * 1500 * time.Millisecond)
+	}
+	if len(rows) == 0 {
+		c.reply("🌍 No pude leer la lista de países ahora mismo (" + firstText(textOfErr(lastErr), "sin respuesta") + "). Prueba en un minuto.")
+		return
+	}
+
+	find := func(text string) map[string]any {
+		needle := strings.ToLower(strings.TrimSpace(text))
+		if needle == "" {
+			return nil
+		}
+		for _, r := range rows {
+			m := jm(r)
+			if strings.ToLower(jtext(m["name"])) == needle {
+				return m
+			}
+		}
+		for _, r := range rows {
+			m := jm(r)
+			if strings.Contains(strings.ToLower(jtext(m["name"])), needle) {
+				return m
+			}
+		}
+		return nil
+	}
+
+	match := find(name)
+	english := ""
+	if match == nil {
+		// La lista viene en inglés: «Japón», «España» o «Alemania» se traducen.
+		if data, err := getMap("https://api.mymemory.translated.net/get?q=" + url.QueryEscape(name) + "&langpair=es|en"); err == nil {
+			english = strings.TrimSpace(jtext(jm(data["responseData"])["translatedText"]))
+			if strings.Contains(strings.ToUpper(english), "MYMEMORY") {
+				english = ""
+			}
+			match = find(english)
+		}
+	}
+	if match == nil {
+		c.reply("🌍 No encontré el país «" + clampText(name, 50) + "». Prueba con otro nombre.")
+		return
+	}
+
+	title := jtext(match["name"])
+	heading := name + " (" + title + ")"
+	if english == "" || strings.EqualFold(english, name) {
+		heading = title
+	}
+	lines := []string{"🌍 " + titleCase(heading),
+		"🏛 Capital: " + firstText(jtext(match["capital"]), "?"),
+		"💵 Moneda: " + firstText(jtext(match["currency"]), "?")}
+	page := strings.ReplaceAll(strings.TrimSpace(name), " ", "_")
+	if sum, err := getMap("https://es.wikipedia.org/api/rest_v1/page/summary/" + url.PathEscape(page)); err == nil {
+		if extract := strings.TrimSpace(jtext(sum["extract"])); extract != "" {
+			lines = append(lines, "", clampText(extract, 800))
+		}
+	}
+	if flag := jtext(match["flag"]); flag != "" {
+		lines = append(lines, "\n🏳 "+flag)
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3000))
+}
+
+func textOfErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func titleCase(s string) string {
+	words := strings.Fields(s)
+	for i, w := range words {
+		if w == "" {
+			continue
+		}
+		words[i] = strings.ToUpper(w[:1]) + w[1:]
+	}
+	return strings.Join(words, " ")
+}
+
+func (c *msgCtx) cmdWiki() {
+	q, ok := c.needArg("wiki")
+	if !ok {
+		return
+	}
+	search, err := getMap("https://es.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=1&srsearch=" + url.QueryEscape(q))
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	hits := ja(jm(search["query"])["search"])
+	if len(hits) == 0 {
+		c.reply("📚 No encontré nada sobre «" + clampText(q, 60) + "» en Wikipedia.")
+		return
+	}
+	title := jtext(jm(hits[0])["title"])
+	page := strings.ReplaceAll(title, " ", "_")
+	link := "https://es.wikipedia.org/wiki/" + url.PathEscape(page)
+	extract := ""
+	if sum, err := getMap("https://es.wikipedia.org/api/rest_v1/page/summary/" + url.PathEscape(page)); err == nil {
+		extract = strings.TrimSpace(jtext(sum["extract"]))
+		if u := jtext(jm(jm(sum["content_urls"])["desktop"])["page"]); u != "" {
+			link = u
+		}
+	}
+	c.reply("📚 " + title + "\n\n" + clampText(firstText(extract, "Artículo: "+title), 2000) + "\n\n🔗 " + link)
+}
+
+func (c *msgCtx) cmdTraducir() {
+	args := strings.Fields(strings.TrimSpace(c.args))
+	if len(args) < 2 {
+		c.reply("Uso: " + c.app.findCommand("traducir").usage + "\nEjemplo: .traducir en hola mundo\nTambién: .traducir es>en texto en inglés")
+		return
+	}
+	target := strings.ToLower(args[0])
+	source := "es"
+	text := strings.Join(args[1:], " ")
+	if strings.Contains(target, ">") {
+		parts := strings.SplitN(strings.ReplaceAll(target, ">", "|"), "|", 2)
+		source, target = parts[0], parts[1]
+	}
+	source = strings.Split(strings.ReplaceAll(source, "_", "-"), "-")[0]
+	target = strings.Split(strings.ReplaceAll(target, "_", "-"), "-")[0]
+	if len(text) > 480 {
+		c.reply("🌐 El texto es muy largo: mándame menos de 480 caracteres.")
+		return
+	}
+	data, err := getMap("https://api.mymemory.translated.net/get?q=" + url.QueryEscape(text) + "&langpair=" + url.QueryEscape(source+"|"+target))
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	translated := jtext(jm(data["responseData"])["translatedText"])
+	if translated == "" {
+		c.reply("🌐 No pude traducir: " + firstText(jtext(data["responseDetails"]), "el servicio no devolvió traducción"))
+		return
+	}
+	c.reply("🌐 " + source + " → " + target + "\n\n" + clampText(htmlReplacer.Replace(translated), 3500))
+}
+
+type rssFeed struct {
+	Channel struct {
+		Items []struct {
+			Title string `xml:"title"`
+			Link  string `xml:"link"`
+		} `xml:"item"`
+	} `xml:"channel"`
+}
+
+func (c *msgCtx) cmdNoticias() {
+	feeds := [][2]string{
+		{"BBC Mundo", "https://feeds.bbci.co.uk/mundo/rss.xml"},
+		{"El País", "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada"},
+	}
+	var blocks []string
+	for _, feed := range feeds {
+		status, body, _, err := doRequest(http.MethodGet, feed[1], map[string]string{"Accept": "application/rss+xml,application/xml,*/*"}, nil, 30*time.Second)
+		if err != nil || status != http.StatusOK {
+			continue
+		}
+		var doc rssFeed
+		if xml.Unmarshal(body, &doc) != nil {
+			continue
+		}
+		lines := []string{"📰 " + feed[0]}
+		for i, item := range doc.Channel.Items {
+			if i >= 4 {
+				break
+			}
+			if item.Title != "" {
+				lines = append(lines, "• "+htmlReplacer.Replace(item.Title)+"\n  "+item.Link)
+			}
+		}
+		if len(lines) > 1 {
+			blocks = append(blocks, strings.Join(lines, "\n"))
+		}
+	}
+	if len(blocks) == 0 {
+		c.reply("📰 No pude leer los periódicos ahora mismo. Inténtalo en un rato.")
+		return
+	}
+	c.reply(clampText(strings.Join(blocks, "\n\n"), 4000))
+}
+
+func (c *msgCtx) cmdPublicar() {
+	raw, ok := c.needArg("publicar")
+	if !ok {
+		return
+	}
+	if len(raw) > 6000 {
+		c.reply("📝 El texto es muy largo: mándame menos de 6000 caracteres.")
+		return
+	}
+	title, bodyText := "Publicación del bot", raw
+	if strings.Contains(raw, "|") {
+		parts := strings.SplitN(raw, "|", 2)
+		title, bodyText = strings.TrimSpace(parts[0]), parts[1]
+	}
+	res, err := yosoPostTelegraph("https://api.telegra.ph/createAccount", map[string]any{"short_name": "botgo", "author_name": "BotGo"})
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	token := jtext(jm(jm(res)["result"])["access_token"])
+	if token == "" {
+		c.reply("📝 Telegraph no me dejó publicar ahora mismo.")
+		return
+	}
+	var content []any
+	for _, line := range strings.Split(bodyText, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		content = append(content, map[string]any{"tag": "p", "children": []any{line}})
+		if len(content) >= 120 {
+			break
+		}
+	}
+	if len(content) == 0 {
+		c.reply("📝 No hay texto para publicar.")
+		return
+	}
+	page, err := yosoPostTelegraph("https://api.telegra.ph/createPage", map[string]any{
+		"access_token": token, "title": clampText(title, 250), "author_name": "BotGo", "content": content,
+	})
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	result := jm(jm(page)["result"])
+	if u := jtext(result["url"]); u != "" {
+		c.reply("📝 Publicado: " + u)
+		return
+	}
+	c.reply("📝 Telegraph rechazó la publicación: " + firstText(jtext(jm(page)["error"]), "error desconocido"))
+}
+
+func yosoPostTelegraph(u string, payload map[string]any) (any, error) {
+	body, _ := json.Marshal(payload)
+	status, data, _, err := doRequest(http.MethodPost, u, map[string]string{"Content-Type": "application/json", "Accept": "application/json"}, body, 60*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", status)
+	}
+	var out any
+	if json.Unmarshal(data, &out) != nil {
+		return nil, errors.New("respuesta inesperada")
+	}
+	return out, nil
+}
+
+func (c *msgCtx) cmdClaves() {
+	ai := "sin configurar (usa DeepSeek de YOSOYYO)"
+	if aiKey != "" {
+		ai = "configurada (" + aiModel + ")"
+	}
+	c.reply("🔑 *Claves y servicios*\n\n" +
+		"• YOSOYYO: `yosoyyo_free` (100 peticiones/día)\n" +
+		"• TubeAPI: clave pública incluida\n" +
+		"• NASA: DEMO_KEY\n" +
+		"• TheMealDB / TheCocktailDB: clave `1`\n" +
+		"• TheSportsDB: clave `123`\n" +
+		"• IA propia: " + ai + "\n\n" +
+		"El resto (CoinGecko, Wikipedia, TVMaze, PokeAPI, Open Library, etc.) no piden clave.")
+}
+
+func (c *msgCtx) cmdBuscar() {
+	q := strings.ToLower(strings.TrimSpace(c.args))
+	if q == "" {
+		c.reply("Uso: " + c.app.findCommand("buscar").usage)
+		return
+	}
+	var found []string
+	for _, cmd := range c.app.cmds {
+		if strings.Contains(strings.ToLower(cmd.name), q) || strings.Contains(strings.ToLower(cmd.desc), q) || strings.Contains(strings.ToLower(cmd.cat), q) {
+			found = append(found, string(prefixes[0])+cmd.name+" — "+cmd.desc)
+			if len(found) >= 12 {
+				break
+			}
+		}
+	}
+	if len(found) == 0 {
+		c.reply("🔍 No encontré comandos para «" + clampText(q, 50) + "».")
+		return
+	}
+	c.reply("🔍 Comandos para «" + q + "»:\n\n" + strings.Join(found, "\n"))
+}
+
+func (c *msgCtx) cmdInfo() {
+	kind := "privado"
+	if c.chat.Server == types.GroupServer {
+		kind = "grupo"
+	}
+	c.reply(fmt.Sprintf("👤 *Tus datos*\n\n• Nombre: %s\n• Número: %s\n• Chat: %s\n• Tipo: %s\n• Versión: %s",
+		c.info.PushName, c.sender.User, c.chat.String(), kind, botVersion))
+}
+
+func (c *msgCtx) cmdSalud() {
+	c.reply(fmt.Sprintf("🩺 *Estado del bot*\n\n• Versión: %s\n• Encendido: %s\n• Goroutines: %d\n• Mensajes en cola: %d/%d\n• Descargas activas: %d/%d\n• IA propia: %s",
+		botVersion, formatUptime(time.Since(startTime)), runtime.NumGoroutine(), len(jobs), queueSize, len(downloadSem), maxDownloads,
+		map[bool]string{true: "configurada", false: "DeepSeek gratis"}[aiKey != ""]))
+}
+
+func (c *msgCtx) cmdStack() {
+	q, ok := c.needArg("stack")
+	if !ok {
+		return
+	}
+	u := buildURL("https://api.stackexchange.com/2.3/search/advanced", map[string]string{
+		"order": "desc", "sort": "relevance", "q": q, "site": "stackoverflow", "pagesize": "3", "filter": "default",
+	})
+	data, err := getMap(u)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	items := ja(data["items"])
+	if len(items) == 0 {
+		c.reply("💻 No encontré preguntas de «" + clampText(q, 60) + "» en Stack Overflow.")
+		return
+	}
+	lines := []string{"💻 Stack Overflow — «" + q + "»", ""}
+	for i, it := range items {
+		if i >= 3 {
+			break
+		}
+		item := jm(it)
+		lines = append(lines, "• "+htmlReplacer.Replace(jtext(item["title"])),
+			fmt.Sprintf("  👍 %s  •  ✅ %s respuestas  •  👀 %s visitas", jtext(item["score"]), jtext(item["answer_count"]), jtext(item["view_count"])),
+			"  "+jtext(item["link"]))
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
+}
+
+func (c *msgCtx) cmdRadio() {
+	q, ok := c.needArg("radio")
+	if !ok {
+		return
+	}
+	res, err := fetchJSONAny(buildURL("https://de1.api.radio-browser.info/json/stations/search", map[string]string{
+		"name": q, "limit": "3", "hidebroken": "true", "order": "clickcount", "reverse": "true",
+	}), nil)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	stations := ja(res)
+	if len(stations) == 0 {
+		c.reply("📻 No encontré emisoras de «" + clampText(q, 60) + "».")
+		return
+	}
+	lines := []string{"📻 Emisoras para «" + q + "»", ""}
+	for i, s := range stations {
+		if i >= 3 {
+			break
+		}
+		st := jm(s)
+		lines = append(lines, "• "+strings.TrimSpace(jtext(st["name"])))
+		details := nonEmpty(jtext(st["country"]), jtext(st["bitrate"])+" kbps", jtext(st["codec"]))
+		lines = append(lines, "  "+strings.Join(details, " • "))
+		if stream := firstText(jtext(st["url_resolved"]), jtext(st["url"])); stream != "" {
+			lines = append(lines, "  "+stream)
+		}
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
+}
+
+func (c *msgCtx) cmdMC() {
+	host, ok := c.needArg("mc")
+	if !ok {
+		return
+	}
+	data, err := getMap("https://api.mcsrvstat.us/3/" + url.PathEscape(strings.TrimSpace(host)))
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if online, _ := data["online"].(bool); !online {
+		c.reply("⛏ El servidor «" + clampText(host, 60) + "» está apagado, no existe o no responde.")
+		return
+	}
+	players := jm(data["players"])
+	version := jtext(data["version"])
+	if v := jm(data["version"]); len(v) > 0 {
+		version = jtext(v["name"])
+	}
+	lines := []string{"⛏ " + host + " — en línea 🟢",
+		fmt.Sprintf("👥 Jugadores: %s/%s", jtext(players["online"]), jtext(players["max"])),
+		"🧩 Versión: " + firstText(version, "?")}
+	if motd := strings.Join(strList(jm(data["motd"])["clean"]), " "); motd != "" {
+		lines = append(lines, "💬 "+motd)
+	}
+	c.reply(strings.Join(lines, "\n"))
+}
+
+func (c *msgCtx) cmdCarta() {
+	count := 1
+	if v := strings.TrimSpace(c.args); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 10 {
+			c.reply("🃏 Puedo sacar entre 1 y 10 cartas.")
+			return
+		}
+		count = n
+	}
+	data, err := getMap(fmt.Sprintf("https://deckofcardsapi.com/api/deck/new/draw/?count=%d", count))
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	cards := ja(data["cards"])
+	if len(cards) == 0 {
+		c.reply("🃏 La baraja no respondió. Prueba otra vez.")
+		return
+	}
+	suits := map[string]string{"HEARTS": "♥️", "DIAMONDS": "♦️", "CLUBS": "♣️", "SPADES": "♠️"}
+	values := map[string]string{"JACK": "J", "QUEEN": "Q", "KING": "K", "ACE": "A"}
+	var shown []string
+	for _, card := range cards {
+		c := jm(card)
+		value := jtext(c["value"])
+		if v, ok := values[value]; ok {
+			value = v
+		}
+		shown = append(shown, suits[jtext(c["suit"])]+" "+value)
+	}
+	caption := "🃏 " + strings.Join(shown, "   ")
+	if err := c.sendImageURL(jtext(jm(cards[0])["image"]), caption); err != nil {
+		c.reply(caption)
+	}
+}
+
+func (c *msgCtx) cmdTrivia() {
+	data, err := getMap("https://opentdb.com/api.php?amount=1&type=multiple&encode=url3986")
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	results := ja(data["results"])
+	if len(results) == 0 {
+		c.reply("❓ No pude sacar una pregunta. Prueba otra vez en un momento.")
+		return
+	}
+	item := jm(results[0])
+	decode := func(v any) string {
+		s, err := url.QueryUnescape(jtext(v))
+		if err != nil {
+			return jtext(v)
+		}
+		return s
+	}
+	question := decode(item["question"])
+	correct := decode(item["correct_answer"])
+	options := []string{correct}
+	for _, o := range ja(item["incorrect_answers"]) {
+		options = append(options, decode(o))
+	}
+	rand.Shuffle(len(options), func(i, j int) { options[i], options[j] = options[j], options[i] })
+	letters := "ABCDEF"
+	lines := []string{"❓ " + question, ""}
+	for i, o := range options {
+		lines = append(lines, fmt.Sprintf("%c. %s", letters[i], o))
+	}
+	lines = append(lines, "", fmt.Sprintf("🏷 %s  •  🎚 %s", decode(item["category"]), decode(item["difficulty"])), "✅ Respuesta: "+correct)
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
+}
+
+func (c *msgCtx) cmdWayback() {
+	u, ok := c.needArg("wayback")
+	if !ok {
+		return
+	}
+	if !strings.HasPrefix(strings.ToLower(u), "http") {
+		u = "https://" + u
+	}
+	data, err := getMap("https://archive.org/wayback/available?url=" + url.QueryEscape(u))
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	snap := jm(jm(data["archived_snapshots"])["closest"])
+	if available, _ := snap["available"].(bool); !available {
+		c.reply("🕰 Internet Archive no tiene copia de esa página.\nPuedes guardarla en https://web.archive.org/save/" + u)
+		return
+	}
+	stamp := jtext(snap["timestamp"])
+	when := "fecha desconocida"
+	if len(stamp) >= 12 {
+		when = fmt.Sprintf("%s-%s-%s %s:%s", stamp[0:4], stamp[4:6], stamp[6:8], stamp[8:10], stamp[10:12])
+	}
+	c.reply("🕰 Copia más cercana: " + when + "\n🔗 " + jtext(snap["url"]))
+}
+
+func (c *msgCtx) cmdSol() {
+	city, ok := c.needArg("sol")
+	if !ok {
+		return
+	}
+	lat, lon, place, err := geocodeCity(city)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	u := fmt.Sprintf("https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&daily=sunrise,sunset,daylight_duration&timezone=auto&forecast_days=1", lat, lon)
+	data, err := getMap(u)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	daily := jm(data["daily"])
+	sunrise := firstText(strList(daily["sunrise"])...)
+	sunset := firstText(strList(daily["sunset"])...)
+	if sunrise == "" || sunset == "" {
+		c.reply("🌅 No hay datos de sol para «" + clampText(city, 40) + "».")
+		return
+	}
+	duration := int(firstFloat(numf(daily, "daylight_duration")))
+	if list := strList(daily["daylight_duration"]); len(list) > 0 {
+		if f, err := strconv.ParseFloat(list[0], 64); err == nil {
+			duration = int(f)
+		}
+	}
+	if len(sunrise) > 16 {
+		sunrise = sunrise[11:16]
+	}
+	if len(sunset) > 16 {
+		sunset = sunset[11:16]
+	}
+	c.reply(fmt.Sprintf("🌅 %s\n☀️ Amanecer: %s\n🌇 Atardecer: %s\n⏳ Duración del día: %d h %d min",
+		place, sunrise, sunset, duration/3600, (duration%3600)/60))
+}
+
+func (c *msgCtx) cmdAccion() {
+	symbol, ok := c.needArg("accion")
+	if !ok {
+		return
+	}
+	data, err := getMap(buildURL("https://api.twelvedata.com/quote", map[string]string{"symbol": strings.ToUpper(symbol), "apikey": "demo"}))
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if code := jtext(data["code"]); code != "" {
+		c.reply("📈 Twelve Data: " + firstText(jtext(data["message"]), "no tiene datos de ese símbolo") +
+			"\nCon la clave «demo» solo funcionan AAPL, BTC/USD y EUR/USD.")
+		return
+	}
+	c.reply(fmt.Sprintf("📈 %s (%s)\n💵 %s %s\n📊 Abrió %s  •  Máx %s  •  Mín %s\n🕒 %s",
+		firstText(jtext(data["name"]), symbol), firstText(jtext(data["symbol"]), strings.ToUpper(symbol)),
+		jtext(data["close"]), jtext(data["currency"]), jtext(data["open"]), jtext(data["high"]), jtext(data["low"]), jtext(data["datetime"])))
+}
+
+func (c *msgCtx) cmdISS() {
+	data, err := getMap("https://api.wheretheiss.at/v1/satellites/25544")
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	lat, lon := numf(data, "latitude"), numf(data, "longitude")
+	c.reply(fmt.Sprintf("🛰 Estación Espacial Internacional\n\n📍 %.4f, %.4f\n🗺 https://www.openstreetmap.org/?mlat=%.4f&mlon=%.4f\n🚀 Altitud: %.1f km\n💨 Velocidad: %.0f km/h\n🌍 Visibilidad: %s",
+		lat, lon, lat, lon, numf(data, "altitude"), numf(data, "velocity"), firstText(jtext(data["visibility"]), "?")))
+}
+
+func (c *msgCtx) cmdColor() {
+	value, ok := c.needArg("color")
+	if !ok {
+		return
+	}
+	hexValue := strings.TrimPrefix(strings.TrimSpace(value), "#")
+	data, err := getMap("https://www.thecolorapi.com/id?hex=" + url.QueryEscape(hexValue))
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	name := jm(data["name"])
+	rgb := jm(data["rgb"])
+	hsl := jm(data["hsl"])
+	c.reply(fmt.Sprintf("🎨 #%s — %s\n\n• RGB: %s, %s, %s\n• HSL: %s, %s%%, %s%%\n• Contraste: %s",
+		firstText(jtext(data["hex"]), hexValue), jtext(name["value"]),
+		jtext(rgb["r"]), jtext(rgb["g"]), jtext(rgb["b"]), jtext(hsl["h"]), jtext(hsl["s"]), jtext(hsl["l"]),
+		firstText(jtext(jm(data["contrast"])["value"]), "?")))
+}
+
+func (c *msgCtx) cmdNombre() {
+	name, ok := c.needArg("nombre")
+	if !ok {
+		return
+	}
+	name = strings.TrimSpace(name)
+	age, _ := getMap("https://api.agify.io/?name=" + url.QueryEscape(name))
+	gender, _ := getMap("https://api.genderize.io/?name=" + url.QueryEscape(name))
+	country, _ := getMap("https://api.nationalize.io/?name=" + url.QueryEscape(name))
+	var countries []string
+	for i, item := range ja(country["country"]) {
+		if i >= 3 {
+			break
+		}
+		entry := jm(item)
+		countries = append(countries, fmt.Sprintf("%s (%.0f%%)", jtext(entry["country_id"]), numf(entry, "probability")*100))
+	}
+	c.reply(fmt.Sprintf("🔮 Nombre: %s\n\n• Edad probable: %s años\n• Género probable: %s (%.0f%%)\n• Países probables: %s",
+		name, firstText(jtext(age["age"]), "?"), firstText(jtext(gender["gender"]), "?"), numf(gender, "probability")*100,
+		firstText(strings.Join(countries, ", "), "?")))
+}
+
+func (c *msgCtx) cmdFeriados() {
+	args := strings.Fields(strings.TrimSpace(c.args))
+	if len(args) == 0 {
+		c.reply("Uso: " + c.app.findCommand("feriados").usage + "\nEjemplo: .feriados CO")
+		return
+	}
+	code := strings.ToUpper(args[0])
+	year := time.Now().Year()
+	if len(args) > 1 {
+		if y, err := strconv.Atoi(args[1]); err == nil {
+			year = y
+		}
+	}
+	res, err := fetchJSONAny(fmt.Sprintf("https://date.nager.at/api/v3/PublicHolidays/%d/%s", year, url.PathEscape(code)), nil)
+	if err != nil {
+		c.reply("📅 No encontré feriados de «" + code + "» para " + strconv.Itoa(year) + ".")
+		return
+	}
+	list := ja(res)
+	if len(list) == 0 {
+		c.reply("📅 No hay feriados para «" + code + "» en " + strconv.Itoa(year) + ".")
+		return
+	}
+	lines := []string{fmt.Sprintf("📅 Feriados de %s en %d", code, year), ""}
+	for i, h := range list {
+		if i >= 15 {
+			break
+		}
+		item := jm(h)
+		lines = append(lines, "• "+jtext(item["date"])+" — "+jtext(item["localName"]))
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
+}
+
+func (c *msgCtx) cmdCerveza() {
+	q, ok := c.needArg("cerveza")
+	if !ok {
+		return
+	}
+	res, err := fetchJSONAny("https://api.openbrewerydb.org/v1/breweries?per_page=3&by_name="+url.QueryEscape(q), nil)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	list := ja(res)
+	if len(list) == 0 {
+		c.reply("🍺 No encontré cervecerías de «" + clampText(q, 50) + "».")
+		return
+	}
+	lines := []string{"🍺 Cervecerías: " + q, ""}
+	for _, b := range list {
+		item := jm(b)
+		lines = append(lines, "• "+jtext(item["name"]),
+			"  "+strings.Join(nonEmpty(jtext(item["brewery_type"]), jtext(item["city"]), jtext(item["country"])), " • "),
+			"  "+jtext(item["website_url"]))
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
+}
+
+func (c *msgCtx) cmdProducto() {
+	code, ok := c.needArg("producto")
+	if !ok {
+		return
+	}
+	data, err := getMap("https://world.openfoodfacts.org/api/v2/product/" + url.PathEscape(strings.TrimSpace(code)) + ".json")
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	product := jm(data["product"])
+	if jtext(data["status"]) != "1" && len(product) == 0 {
+		c.reply("🛒 No encontré ese producto en Open Food Facts.")
+		return
+	}
+	nutriments := jm(product["nutriments"])
+	c.reply(fmt.Sprintf("🛒 %s\n🏷 %s\n\n🔥 %s kcal/100 g\n🧈 Grasas: %s g\n🍬 Azúcares: %s g\n🧂 Sal: %s g\n💪 Proteínas: %s g",
+		firstText(jtext(product["product_name"]), "Producto"), firstText(jtext(product["brands"]), "?"),
+		jtext(nutriments["energy-kcal_100g"]), jtext(nutriments["fat_100g"]), jtext(nutriments["sugars_100g"]),
+		jtext(nutriments["salt_100g"]), jtext(nutriments["proteins_100g"])))
+}
+
+func (c *msgCtx) cmdMusica() {
+	q, ok := c.needArg("musica")
+	if !ok {
+		return
+	}
+	data, err := getMap(buildURL("https://musicbrainz.org/ws/2/artist/", map[string]string{"query": q, "fmt": "json", "limit": "3"}))
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	artists := ja(data["artists"])
+	if len(artists) == 0 {
+		c.reply("🎵 No encontré artistas de «" + clampText(q, 50) + "» en MusicBrainz.")
+		return
+	}
+	lines := []string{"🎵 MusicBrainz: " + q, ""}
+	for i, a := range artists {
+		if i >= 3 {
+			break
+		}
+		artist := jm(a)
+		lines = append(lines, "• "+jtext(artist["name"]))
+		if kind := jtext(artist["type"]); kind != "" {
+			lines = append(lines, "  🏷 "+kind+"  •  🌍 "+firstText(jtext(artist["country"]), "?"))
+		}
+		lines = append(lines, "  https://musicbrainz.org/artist/"+jtext(artist["id"]))
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
+}
+
+func (c *msgCtx) cmdLetra() {
+	raw, ok := c.needArg("letra")
+	if !ok {
+		return
+	}
+	parts := strings.SplitN(raw, "-", 2)
+	if len(parts) < 2 {
+		c.reply("Uso: " + c.app.findCommand("letra").usage + "\nEjemplo: .letra Coldplay - Yellow")
+		return
+	}
+	artist, title := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	data, err := getMap("https://api.lyrics.ovh/v1/" + url.PathEscape(artist) + "/" + url.PathEscape(title))
+	if err != nil {
+		c.reply("🎤 No encontré la letra de «" + title + "» de " + artist + ".")
+		return
+	}
+	lyrics := strings.TrimSpace(jtext(data["lyrics"]))
+	if lyrics == "" {
+		c.reply("🎤 No encontré la letra de esa canción.")
+		return
+	}
+	c.reply("🎤 " + artist + " — " + title + "\n\n" + clampText(lyrics, 3800))
+}
+
+func (c *msgCtx) cmdDeporte() {
+	q, ok := c.needArg("deporte")
+	if !ok {
+		return
+	}
+	data, err := getMap(buildURL("https://www.thesportsdb.com/api/v1/json/123/searchteams.php", map[string]string{"t": q}))
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	teams := ja(data["teams"])
+	if len(teams) == 0 {
+		c.reply("🏟 No encontré el equipo «" + clampText(q, 50) + "».")
+		return
+	}
+	team := jm(teams[0])
+	lines := []string{"🏟 " + jtext(team["strTeam"]),
+		"🏆 " + firstText(jtext(team["strLeague"]), "?") + "  •  📍 " + firstText(jtext(team["strLocation"]), "?"),
+		"📅 " + firstText(jtext(team["intFormedYear"]), "?")}
+	if text := strings.TrimSpace(jtext(team["strDescriptionEN"])); text != "" {
+		lines = append(lines, "", clampText(text, 900))
+	}
+	lines = append(lines, "\n🔗 "+jtext(team["strWebsite"]))
+	c.sendWithOptionalImage(strings.Join(lines, "\n"), jtext(team["strTeamBadge"]))
+}
+
+func (c *msgCtx) cmdCovid() {
+	place := strings.TrimSpace(c.args)
+	u := "https://disease.sh/v3/covid-19/all"
+	if place != "" {
+		u = "https://disease.sh/v3/covid-19/countries/" + url.PathEscape(place)
+	}
+	data, err := getMap(u)
+	if err != nil {
+		c.reply("🦠 No encontré datos de COVID-19 para «" + clampText(place, 50) + "».")
+		return
+	}
+	name := firstText(jtext(data["country"]), "Mundo")
+	c.reply(fmt.Sprintf("🦠 COVID-19 — %s\n\n• Casos: %.0f\n• Muertes: %.0f\n• Recuperados: %.0f\n• Activos: %.0f\n• Fallecidos por millón: %.1f",
+		name, numf(data, "cases"), numf(data, "deaths"), numf(data, "recovered"), numf(data, "active"), numf(data, "deathsPerOneMillion")))
+}
+
+func (c *msgCtx) cmdApp() {
+	q, ok := c.needArg("app")
+	if !ok {
+		return
+	}
+	data, err := getMap(buildURL("https://itunes.apple.com/search", map[string]string{"term": q, "entity": "software", "limit": "3"}))
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	apps := ja(data["results"])
+	if len(apps) == 0 {
+		c.reply("📱 No encontré apps de «" + clampText(q, 50) + "».")
+		return
+	}
+	lines := []string{"📱 App Store: " + q, ""}
+	for i, a := range apps {
+		if i >= 3 {
+			break
+		}
+		app := jm(a)
+		lines = append(lines, "• "+jtext(app["trackName"]),
+			"  👤 "+jtext(app["sellerName"])+"  •  ⭐ "+jtext(app["averageUserRating"])+"  •  💰 "+jtext(app["formattedPrice"]),
+			"  "+jtext(app["trackViewUrl"]))
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
+}
+
+func (c *msgCtx) cmdUniversidad() {
+	country, ok := c.needArg("universidad")
+	if !ok {
+		return
+	}
+	res, err := fetchJSONAny("http://universities.hipolabs.com/search?country="+url.QueryEscape(country), nil)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	list := ja(res)
+	if len(list) == 0 {
+		c.reply("🎓 No encontré universidades de «" + clampText(country, 50) + "».")
+		return
+	}
+	lines := []string{"🎓 Universidades de " + country + " (" + strconv.Itoa(len(list)) + "):", ""}
+	for i, u := range list {
+		if i >= 8 {
+			break
+		}
+		item := jm(u)
+		lines = append(lines, "• "+jtext(item["name"]))
+		if domains := strList(item["domains"]); len(domains) > 0 {
+			lines = append(lines, "  "+domains[0])
+		}
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
+}
+
+func (c *msgCtx) cmdMar() {
+	city, ok := c.needArg("mar")
+	if !ok {
+		return
+	}
+	lat, lon, place, err := geocodeCity(city)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	u := fmt.Sprintf("https://marine-api.open-meteo.com/v1/marine?latitude=%.4f&longitude=%.4f&current=wave_height,wave_period,wave_direction,sea_surface_temperature&timezone=auto", lat, lon)
+	data, err := getMap(u)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	cur := jm(data["current"])
+	if len(cur) == 0 {
+		c.reply("🌊 No hay datos de oleaje para «" + clampText(city, 40) + "» (¿está lejos del mar?).")
+		return
+	}
+	c.reply(fmt.Sprintf("🌊 %s\n\n• Altura de ola: %s m\n• Periodo: %s s\n• Dirección: %s°\n• Temperatura del mar: %s °C\n🕒 %s",
+		place, jtext(cur["wave_height"]), jtext(cur["wave_period"]), jtext(cur["wave_direction"]), jtext(cur["sea_surface_temperature"]), jtext(cur["time"])))
+}
+
+func (c *msgCtx) cmdF1() {
+	data, err := getMap("https://api.jolpi.ca/ergast/f1/current/last/results.json")
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	races := ja(jm(jm(data["MRData"])["RaceTable"])["Races"])
+	if len(races) == 0 {
+		c.reply("🏎 No hay resultados de F1 ahora mismo.")
+		return
+	}
+	race := jm(races[0])
+	lines := []string{"🏎 " + jtext(race["raceName"]) + " — " + jtext(race["date"]), ""}
+	for i, r := range ja(race["Results"]) {
+		if i >= 5 {
+			break
+		}
+		result := jm(r)
+		driver := jm(result["Driver"])
+		lines = append(lines, fmt.Sprintf("%s. %s %s — %s", jtext(result["position"]), jtext(driver["givenName"]), jtext(driver["familyName"]), jtext(jm(result["Constructor"])["name"])))
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3000))
+}
+
+func (c *msgCtx) cmdHTTP() {
+	code := strings.TrimSpace(c.args)
+	n, err := strconv.Atoi(code)
+	if err != nil || n < 100 || n > 599 {
+		c.reply("Uso: " + c.app.findCommand("http").usage + "\nEjemplo: .http 404")
+		return
+	}
+	meaning := map[int]string{200: "OK", 201: "Created", 204: "No Content", 301: "Moved Permanently", 302: "Found", 304: "Not Modified", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 408: "Request Timeout", 409: "Conflict", 418: "I'm a teapot", 429: "Too Many Requests", 500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout"}[n]
+	caption := fmt.Sprintf("🐱 HTTP %d — %s", n, firstText(meaning, "código HTTP"))
+	if err := c.sendImageURL(fmt.Sprintf("https://http.cat/%d.jpg", n), caption); err != nil {
+		c.reply(caption)
+	}
+}
+
+func (c *msgCtx) cmdDato() {
+	data, err := getMap("https://uselessfacts.jsph.pl/api/v2/facts/random?language=es")
+	if err != nil {
+		if data, err = getMap("https://uselessfacts.jsph.pl/api/v2/facts/random"); err != nil {
+			c.fail(err)
+			return
+		}
+	}
+	text := firstText(jtext(data["text"]), jtext(data["fact"]))
+	if text == "" {
+		c.reply("🧠 No encontré un dato curioso ahora mismo.")
+		return
+	}
+	c.reply("🧠 " + clampText(text, 3000))
+}
+
+func (c *msgCtx) cmdPerro() {
+	data, err := getMap("https://dog.ceo/api/breeds/image/random")
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if err := c.sendImageURL(jtext(data["message"]), "🐶"); err != nil {
+		c.fail(err)
+	}
+}
+
+func (c *msgCtx) cmdGato() {
+	u := fmt.Sprintf("https://cataas.com/cat?width=600&t=%d", rand.IntN(1e9))
+	if err := c.sendImageURL(u, "🐱"); err != nil {
+		c.fail(err)
+	}
+}
+
+func (c *msgCtx) cmdZorro() {
+	data, err := getMap("https://randomfox.ca/floof/")
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	if err := c.sendImageURL(jtext(data["image"]), "🦊"); err != nil {
+		c.fail(err)
+	}
+}
+
+func (c *msgCtx) cmdChiste() {
+	data, err := getMap("https://v2.jokeapi.dev/joke/Any?lang=es&blacklistFlags=nsfw,racist,sexist")
+	if err != nil || jb(data["error"]) {
+		data, err = getMap("https://v2.jokeapi.dev/joke/Any?lang=en&blacklistFlags=nsfw,racist,sexist")
+	}
+	if err != nil || jb(data["error"]) {
+		c.reply("😂 No encontré chistes ahora mismo.")
+		return
+	}
+	if jtext(data["type"]) == "twopart" {
+		c.reply("😂 " + jtext(data["setup"]) + "\n\n" + jtext(data["delivery"]))
+		return
+	}
+	c.reply("😂 " + jtext(data["joke"]))
+}
+
+func jb(v any) bool {
+	b, _ := v.(bool)
+	return b
+}
+
+func (c *msgCtx) cmdConsejo() {
+	data, err := getMap("https://api.adviceslip.com/advice")
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	c.reply("💡 " + firstText(jtext(jm(data["slip"])["advice"]), "No hay consejo ahora mismo."))
+}
+
+func (c *msgCtx) cmdAburrido() {
+	data, err := getMap("https://bored-api.appbrewery.com/random")
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	c.reply(fmt.Sprintf("🎲 %s\n\n🏷 Tipo: %s  •  👥 Participantes: %s  •  💰 Precio: %s",
+		jtext(data["activity"]), jtext(data["type"]), jtext(data["participants"]), jtext(data["price"])))
 }
 
 // ─────────────────────────── Comandos: grupos ───────────────────────────

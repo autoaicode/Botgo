@@ -195,7 +195,7 @@ Solo se pueden convertir imágenes que el bot haya recibido desde que está ence
 |---------|----------|
 | `.play <texto o enlace>` | Audio MP3 128 kbps (si escribes texto, busca el primero en YouTube) |
 | `.video <enlace> [360\|480\|720]` | Video MP4, 480p por defecto y 720p como máximo |
-| `.tiktok <enlace> [360\|480\|720]` | Video de TikTok sin watermark (Go puro; usa yt-dlp si está instalado) |
+| `.tiktok <enlace o texto>` | Video de TikTok sin watermark vía tikwm (con texto busca y manda hasta 3 en álbum) |
 | `.kwai <enlace>` | Video de Kwai sin marca de agua (scraping del `contentUrl`) |
 | `.pinterest <enlace o texto>` | Pin o tablero como álbum; con texto busca (API y respaldo `r.jina.ai`) |
 
@@ -229,15 +229,108 @@ Límites pensados para un teléfono: audio de hasta **15 min / 16 MB**, video de
 corte automático a los 5 minutos. Cada descarga usa una carpeta temporal propia que se borra al
 terminar, y al arrancar se limpian los restos de más de 3 horas.
 
+### Descargas con APIs gratis (sin instalar nada)
+
+Estos comandos son un port de los métodos de
+[Bot.python](https://github.com/Andresv27728/Bot.python) (el bot de Telegram del mismo autor) y usan
+claves públicas gratuitas, así que funcionan en un hosting donde no se puede instalar `pip`, `apt`
+ni yt-dlp.
+
+| Comando | Qué hace |
+|---------|----------|
+| `.instagram <enlace>` | Foto o video de un post de Instagram (hasta 4 medios en álbum) |
+| `.facebook <enlace>` | Video de Facebook o reel en HD/SD |
+| `.fbstalk <enlace>` | Info de un video o perfil de Facebook |
+| `.spotify <búsqueda>` | Busca canciones en Spotify con duración y enlace |
+| `.spotifydl <enlace>` | Baja una canción de Spotify como audio |
+| `.mediafire <enlace>` | Archivo de MediaFire (lee la página y baja el enlace directo) |
+| `.captura <url>` | Captura de pantalla de una web |
+| `.tourl <url>` | Sube un archivo a servidores públicos y devuelve los enlaces |
+| `.ytmusic <búsqueda>` | Busca música en YouTube Music |
+
+`.play` y `.video` de YouTube **también funcionan sin yt-dlp**: si el binario no está, el bot pide
+los enlaces a `YOSOYYO /api/youtube/v2` y, si esa ruta falla, a **TubeAPI**. Así el mismo comando
+sirve en Termux (con yt-dlp) y en un hosting gratis (sin nada instalado).
+
+TikTok usa **tikwm.com**, que devuelve el MP4 sin marca de agua y también permite buscar por texto;
+si tikwm falla, se usa el respaldo en Go puro que lee el `playAddr` de la página.
+
 ### IA
 
 | Comando | Qué hace |
 |---------|----------|
-| `.ai <pregunta>` | Respuesta de un modelo OpenAI-compatible (límite diario por usuario) |
+| `.ai <pregunta>` | Modelo OpenAI-compatible si hay `AI_API_KEY`; si no, DeepSeek gratis |
+| `.deepseek <pregunta>` | IA DeepSeek de la API de YOSOYYO (gratis) |
+| `.deepai <pregunta>` | Chat de DeepAI (`deepai.org/chat`) |
+| `.humanizar [estilo] <texto>` | Reescribe un texto con HumanizeAI (estilos: informal, formal, académico…) |
+| `.tts <texto>` | Convierte un texto en nota de voz |
+| `.brat <texto>` / `.bratvid <texto>` | Imagen o video con el estilo brat |
+| `.banner <texto>` | Banner de bienvenida |
+| `.cumple <nombre> <edad> <fecha>` | Tarjeta de cumpleaños |
+| `.nivel <nombre> <nivel> <xp> <máx>` | Tarjeta de nivel |
+| `.apistatus` | Consumo diario de la API de YOSOYYO |
 
-Necesita `AI_API_KEY`; sin ella el comando avisa que falta configurarlo. Funciona con cualquier
-API compatible con OpenAI cambiando `AI_BASE_URL` y `AI_MODEL`. El límite por usuario y día es
-`AI_DAILY_LIMIT` y los modelos permitidos se limitan con `AI_MODELS`.
+Con `AI_API_KEY` funciona cualquier API compatible con OpenAI cambiando `AI_BASE_URL` y `AI_MODEL`.
+Sin clave, `.ai` cae en DeepSeek gratis. El límite por usuario y día es `AI_DAILY_LIMIT` y los
+modelos permitidos se limitan con `AI_MODELS`.
+
+### Consultas y datos
+
+Todas usan APIs públicas gratuitas (ninguna necesita clave):
+
+| Comando | Qué hace |
+|---------|----------|
+| `.wiki <tema>` | Resumen de Wikipedia en español |
+| `.traducir <idioma> <texto>` | Traduce con MyMemory (también `.traducir es>en texto`) |
+| `.noticias` | Titulares de BBC Mundo y El País (RSS) |
+| `.cripto <moneda>` | Precio en USD/EUR y variación 24 h (CoinGecko) |
+| `.divisa <cantidad> <de> <a>` | Convierte divisas (ej. `.divisa 100 USD EUR`) |
+| `.sismos` | Sismos de magnitud 2.5+ en las últimas 24 h (USGS) |
+| `.pokemon <nombre>` | Ficha con tipos, stats e imagen (PokeAPI) |
+| `.github <usuario>` | Perfil y repos recientes de GitHub |
+| `.ip <ip o dominio>` | Geolocalización (ip-api) |
+| `.dns <dominio> [tipo]` | Consulta DNS por Google (A, MX, TXT…) |
+| `.whois <dominio>` | Registro y caducidad vía RDAP |
+| `.nasa [tema]` | Foto astronómica del día o imágenes de la NASA |
+| `.receta [plato]` / `.trago [nombre]` | Receta o cóctel con ingredientes (TheMealDB/TheCocktailDB) |
+| `.serie <título>` | Serie con sinopsis (TVMaze) |
+| `.anime <título>` | Anime con portada y sinopsis (AniList) |
+| `.libro <título>` | Libro y portada (Open Library) |
+| `.aire <ciudad>` | Calidad del aire (Open-Meteo) |
+| `.pais <nombre>` | Capital, moneda y resumen del país |
+| `.stack <búsqueda>` | Preguntas de Stack Overflow |
+| `.radio <nombre>` | Emisoras de radio en línea |
+| `.mc <servidor>` | Estado de un servidor de Minecraft |
+| `.trivia` | Pregunta de trivia con opciones |
+| `.wayback <url>` | Copia más antigua en Internet Archive |
+| `.sol <ciudad>` | Amanecer, atardecer y duración del día |
+| `.accion <símbolo>` | Cotización (Twelve Data, clave `demo`) |
+| `.iss` | Posición de la Estación Espacial Internacional |
+| `.color <hex>` | Datos de un color |
+| `.nombre <nombre>` | Edad, género y país probables |
+| `.feriados <código> [año]` | Feriados oficiales (ej. `.feriados CO`) |
+| `.producto <código>` | Info nutricional (Open Food Facts) |
+| `.musica <artista>` / `.letra <artista> - <canción>` | MusicBrainz y letras |
+| `.deporte <equipo>` | Ficha de equipo (TheSportsDB) |
+| `.covid [país]` | Datos de COVID-19 |
+| `.app <búsqueda>` / `.universidad <país>` | App Store y universidades |
+| `.mar <ciudad>` / `.f1` | Oleaje y última carrera de F1 |
+| `.publicar [título \|] <texto>` | Publica un texto largo en telegra.ph |
+| `.claves` | Qué claves usa el bot y cuáles son gratis |
+| `.buscar <texto>` | Encuentra un comando por nombre o tema |
+| `.info` / `.salud` | Tus datos de WhatsApp / estado del bot |
+
+### Diversión
+
+| Comando | Qué hace |
+|---------|----------|
+| `.perro` / `.gato` / `.zorro` | Foto aleatoria |
+| `.carta [cantidad]` | Saca cartas de la baraja |
+| `.chiste` | Un chiste malo (JokeAPI) |
+| `.dato` | Dato curioso al azar |
+| `.consejo` | Consejo al azar |
+| `.aburrido` | Actividad para no aburrirte |
+| `.http <código>` | Gato con el significado del código HTTP |
 
 ### Grupos (solo administradores, salvo `.warns`)
 
@@ -276,7 +369,7 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 | `OWNER_NUMBER` | —           | Dueño del bot: restringe `.update` y cuenta como admin |
 | `LOG_LEVEL`    | `ERROR`     | `DEBUG`, `INFO`, `WARN` o `ERROR` |
 | `WARN_LIMIT`   | `3`         | Avisos antes de expulsar |
-| `AI_API_KEY`   | —           | Clave de la IA; sin ella `.ai` queda desactivado |
+| `AI_API_KEY`   | —           | Clave de la IA propia; sin ella `.ai` usa DeepSeek gratis |
 | `AI_BASE_URL`  | `https://api.z.ai/api/paas/v4` | Base OpenAI-compatible |
 | `AI_MODEL`     | `glm-4.5-air` | Modelo por defecto |
 | `AI_MODELS`    | `glm-4.5-air,glm-4.6` | Modelos permitidos (allowlist) |
