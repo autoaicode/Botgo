@@ -195,9 +195,11 @@ Solo se pueden convertir imágenes que el bot haya recibido desde que está ence
 |---------|----------|
 | `.play <texto o enlace>` | Audio MP3 128 kbps (si escribes texto, busca el primero en YouTube) |
 | `.video <enlace> [360\|480\|720]` | Video MP4, 480p por defecto y 720p como máximo |
+| `.shorts <enlace>` | YouTube Short en MP4 (720p) |
+| `.ytsearch <búsqueda>` | Busca videos en YouTube y lista hasta 8 con enlace |
 | `.tiktok <enlace o texto>` | Video de TikTok sin watermark vía tikwm (con texto busca y manda hasta 3 en álbum) |
 | `.kwai <enlace>` | Video de Kwai sin marca de agua (scraping del `contentUrl`) |
-| `.pinterest <enlace o texto>` | Pin o tablero como álbum; con texto busca (API y respaldo `r.jina.ai`) |
+| `.pinterest <enlace o texto>` | Pin o tablero como álbum; con texto busca (API de YOSOYYO, buscador de Pinterest y `r.jina.ai`) |
 
 `.play` y `.video` funcionan con **YouTube, TikTok, Facebook, Instagram y X** (todo lo que soporta
 yt-dlp). La plataforma se detecta por el enlace. `.tiktok` **no necesita yt-dlp**: lee el `playAddr`
@@ -212,10 +214,11 @@ ahí). Si el video es privado o de otra región, avisa.
 `.pinterest` acepta el enlace de un **pin** (manda el video si es un video pin o la imagen), de un
 **tablero** (`pinterest.com/usuario/tablero/`) o de un **perfil**, y lo envía como **álbum** de hasta
 10 imágenes. Si le pasas texto (por ejemplo `.pinterest gatos`), busca y manda los resultados en
-álbum con dos rutas en cascada:
+álbum con tres rutas en cascada:
 
-1. El buscador interno de Pinterest (`BaseSearchResource`).
-2. Si responde **403** (típico desde servidores), renderiza la misma página de búsqueda con
+1. La API de YOSOYYO (`/api/pinterest`), que es la más rápida.
+2. El buscador interno de Pinterest (`BaseSearchResource`).
+3. Si responde **403** (típico desde servidores), renderiza la misma página de búsqueda con
    `https://r.jina.ai/` y saca las imágenes de `i.pinimg.com` (se piden en tamaño `originals`).
 
 Si ambas fallan, avisa y sugiere mandar el enlace del pin o del tablero. El respaldo usa un servicio
@@ -245,12 +248,14 @@ ni yt-dlp.
 | `.spotifydl <enlace>` | Baja una canción de Spotify como audio |
 | `.mediafire <enlace>` | Archivo de MediaFire (lee la página y baja el enlace directo) |
 | `.captura <url>` | Captura de pantalla de una web |
+| `.curl <url>` | Código de estado, tipo de contenido y vista previa del cuerpo de una URL |
 | `.tourl <url>` | Sube un archivo a servidores públicos y devuelve los enlaces |
 | `.ytmusic <búsqueda>` | Busca música en YouTube Music |
 
-`.play` y `.video` de YouTube **también funcionan sin yt-dlp**: si el binario no está, el bot pide
-los enlaces a `YOSOYYO /api/youtube/v2` y, si esa ruta falla, a **TubeAPI**. Así el mismo comando
-sirve en Termux (con yt-dlp) y en un hosting gratis (sin nada instalado).
+`.play`, `.video` y `.shorts` de YouTube **también funcionan sin yt-dlp**: si el binario no está, el
+bot pide los enlaces a `YOSOYYO /api/youtube/v2` y, si esa ruta falla, a **TubeAPI**. Así el mismo
+comando sirve en Termux (con yt-dlp) y en un hosting gratis (sin nada instalado). `.ytsearch` usa
+`/api/ytsearch` para buscar y devuelve títulos, canal, duración y enlace de cada video.
 
 TikTok usa **tikwm.com**, que devuelve el MP4 sin marca de agua y también permite buscar por texto;
 si tikwm falla, se usa el respaldo en Go puro que lee el `playAddr` de la página.
@@ -310,7 +315,7 @@ Todas usan APIs públicas gratuitas (ninguna necesita clave):
 | `.nombre <nombre>` | Edad, género y país probables |
 | `.feriados <código> [año]` | Feriados oficiales (ej. `.feriados CO`) |
 | `.producto <código>` | Info nutricional (Open Food Facts) |
-| `.musica <artista>` / `.letra <artista> - <canción>` | MusicBrainz y letras |
+| `.musica <artista>` / `.letra <artista> - <canción>` | MusicBrainz y letras (lyrics.ovh y respaldo de YOSOYYO) |
 | `.deporte <equipo>` | Ficha de equipo (TheSportsDB) |
 | `.covid [país]` | Datos de COVID-19 |
 | `.app <búsqueda>` / `.universidad <país>` | App Store y universidades |

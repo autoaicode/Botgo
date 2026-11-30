@@ -72,7 +72,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.6.0"
+	botVersion = "1.7.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Rendimiento: mensajes procesados en paralelo y tamaño de la cola.
@@ -890,9 +890,9 @@ func (app *App) initCommands() {
 	// Stickers y utilidades
 	add(&command{name: "sticker", aliases: []string{"s", "stiker"}, usage: ".sticker (responde a una imagen o video)",
 		desc: "Convierte imagen o video en sticker", cat: "Multimedia", run: (*msgCtx).cmdSticker})
-	add(&command{name: "play", aliases: []string{"mp3", "audio", "song"}, usage: ".play <texto o enlace>",
+	add(&command{name: "play", aliases: []string{"mp3", "audio", "song", "yt", "ytmp3"}, usage: ".play <texto o enlace>",
 		desc: "Descarga audio MP3 (YouTube/TikTok/Facebook)", cat: "Descargas", run: (*msgCtx).cmdPlay})
-	add(&command{name: "video", aliases: []string{"mp4", "dl"}, usage: ".video <enlace> [360|480|720]",
+	add(&command{name: "video", aliases: []string{"mp4", "dl", "ytmp4"}, usage: ".video <enlace> [360|480|720]",
 		desc: "Descarga video MP4 hasta 720p", cat: "Descargas", run: (*msgCtx).cmdVideo})
 	add(&command{name: "tiktok", aliases: []string{"tt"}, usage: ".tiktok <enlace> [360|480|720]",
 		desc: "Descarga un video de TikTok", cat: "Descargas", run: (*msgCtx).cmdTikTok})
@@ -976,6 +976,12 @@ func (app *App) initCommands() {
 		desc: "Sube un archivo y devuelve enlaces", cat: "Descargas", run: (*msgCtx).cmdToURL})
 	add(&command{name: "ytmusic", aliases: []string{}, usage: ".ytmusic <búsqueda>",
 		desc: "Busca música en YouTube Music", cat: "Descargas", run: (*msgCtx).cmdYTMusic})
+	add(&command{name: "ytsearch", aliases: []string{"yts", "buscarvideo"}, usage: ".ytsearch <búsqueda>",
+		desc: "Busca videos en YouTube y da los enlaces", cat: "Descargas", run: (*msgCtx).cmdYTSearch})
+	add(&command{name: "shorts", aliases: []string{"ytshorts"}, usage: ".shorts <enlace>",
+		desc: "Descarga un YouTube Short en MP4", cat: "Descargas", run: (*msgCtx).cmdShorts})
+	add(&command{name: "curl", aliases: []string{"webinfo", "fetch"}, usage: ".curl <url>",
+		desc: "Estado, tipo y vista previa de una URL", cat: "Utilidades", run: (*msgCtx).cmdCurl})
 
 	// IA
 	add(&command{name: "deepseek", aliases: []string{"ds"}, usage: ".deepseek <pregunta>",
@@ -2392,7 +2398,10 @@ type pinterestSearchResult struct {
 func (c *msgCtx) pinterestSearch(q string) {
 	c.reply("🔎 Buscando en Pinterest: *" + clampText(q, 120) + "*")
 
-	urls, apiErr := pinterestSearchAPI(q)
+	urls, apiErr := pinterestSearchYoso(q)
+	if len(urls) == 0 {
+		urls, apiErr = pinterestSearchAPI(q)
+	}
 	if len(urls) == 0 {
 		urls, _ = pinterestSearchJina(q)
 	}
@@ -2434,6 +2443,26 @@ func (c *msgCtx) pinterestSearch(q string) {
 	if err := c.sendMediaItems(items, "🔎 Resultados de: "+clampText(q, 120)); err != nil {
 		c.reply("❌ No pude enviar los archivos: " + err.Error())
 	}
+}
+
+// pinterestSearchYoso busca con la API de YOSOYYO: es la ruta rápida, porque no
+// hace scraping ni depende de r.jina.ai.
+func pinterestSearchYoso(q string) ([]string, error) {
+	res, err := yosoJSON("/api/pinterest", map[string]string{"q": q, "limite": "10"}, 90*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	var urls []string
+	for _, item := range ja(res) {
+		m := jm(item)
+		if strings.EqualFold(jtext(m["tipo"]), "video") {
+			continue
+		}
+		if u := firstText(jtext(m["descarga"]), jtext(m["url"])); strings.HasPrefix(u, "http") {
+			urls = append(urls, u)
+		}
+	}
+	return urls, nil
 }
 
 // pinterestSearchAPI usa el buscador interno de Pinterest (puede dar 403).
@@ -3699,6 +3728,115 @@ func (c *msgCtx) cmdMediafire() {
 	if err != nil {
 		c.fail(err)
 	}
+}
+
+// ── YouTube: búsqueda, Shorts y vista previa de URLs ──
+
+func (c *msgCtx) cmdYTSearch() {
+	q, ok := c.needArg("ytsearch")
+	if !ok {
+		return
+	}
+	c.reply("🔎 Buscando en YouTube: *" + clampText(q, 120) + "*")
+	res, err := yosoJSON("/api/ytsearch", map[string]string{"q": q}, 90*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	videos := ja(res)
+	if len(videos) == 0 {
+		if m := jm(res); len(m) > 0 {
+			videos = []any{m}
+		}
+	}
+
+	lines := []string{"🔎 Resultados de YouTube: " + clampText(q, 120)}
+	shown := 0
+	for _, v := range videos {
+		if shown >= 8 {
+			break
+		}
+		item := jm(v)
+		link := firstText(jtext(item["videoUrl"]), jtext(item["url"]))
+		if link == "" {
+			continue
+		}
+		shown++
+		line := fmt.Sprintf("%d. %s", shown, clampText(firstText(jtext(item["title"]), "Sin título"), 70))
+		if channel := jtext(item["channelName"]); channel != "" {
+			line += "\n   👤 " + clampText(channel, 40)
+		}
+		var meta []string
+		if d := jtext(item["duration"]); d != "" {
+			meta = append(meta, "⏱ "+d)
+		}
+		if views := jtext(item["views"]); views != "" {
+			meta = append(meta, "👁 "+views)
+		}
+		if when := jtext(item["publishedAgo"]); when != "" {
+			meta = append(meta, "📅 "+when)
+		}
+		if len(meta) > 0 {
+			line += "\n   " + strings.Join(meta, " · ")
+		}
+		lines = append(lines, line, "   "+link)
+	}
+	if shown == 0 {
+		c.reply("🔍 No encontré videos para «" + clampText(q, 80) + "».")
+		return
+	}
+	lines = append(lines, "", "Baja uno con .play <enlace> o .video <enlace>")
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
+}
+
+func (c *msgCtx) cmdShorts() {
+	raw := strings.TrimSpace(c.args)
+	if raw == "" {
+		c.reply("Uso: " + c.app.findCommand("shorts").usage)
+		return
+	}
+	if youtubeID(raw) == "" {
+		c.reply("📱 Mándame el enlace de un Short, por ejemplo:\n.shorts https://youtube.com/shorts/xxxx")
+		return
+	}
+	// Un Short es un video normal de YouTube: se baja a 720p con la ruta de siempre.
+	c.args = raw + " 720"
+	c.downloadMedia(true)
+}
+
+func (c *msgCtx) cmdCurl() {
+	raw, ok := c.needArg("curl")
+	if !ok {
+		return
+	}
+	link := raw
+	if !strings.HasPrefix(strings.ToLower(link), "http") {
+		link = "https://" + link
+	}
+	c.reply("🌐 Consultando *" + clampText(link, 120) + "*...")
+	res, err := yosoJSON("/api/cmd", map[string]string{"url": link}, 120*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	page := jm(res)
+	final := firstText(jtext(page["final_url"]), link)
+	status := strings.TrimSpace(jtext(page["status_code"]) + " " + jtext(page["status_text"]))
+	lines := []string{"🌐 " + final, "📡 " + firstText(status, "?")}
+	if ctype := jtext(page["content_type"]); ctype != "" {
+		lines = append(lines, "📄 "+ctype)
+	}
+	if size := jtext(page["bytes"]); size != "" {
+		line := "📦 " + size + " bytes"
+		if truncated, _ := page["truncated"].(bool); truncated {
+			line += " (cuerpo recortado por la API)"
+		}
+		lines = append(lines, line)
+	}
+	if body := strings.TrimSpace(jtext(page["body"])); body != "" {
+		lines = append(lines, "", codeBlock(clampText(body, 900), 1000))
+	}
+	c.reply(clampText(strings.Join(lines, "\n"), 3500))
 }
 
 // ── Captura de web y subida a servidores ──
@@ -5689,17 +5827,26 @@ func (c *msgCtx) cmdLetra() {
 		return
 	}
 	artist, title := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
-	data, err := getMap("https://api.lyrics.ovh/v1/" + url.PathEscape(artist) + "/" + url.PathEscape(title))
-	if err != nil {
-		c.reply("🎤 No encontré la letra de «" + title + "» de " + artist + ".")
-		return
+	if data, err := getMap("https://api.lyrics.ovh/v1/" + url.PathEscape(artist) + "/" + url.PathEscape(title)); err == nil {
+		if lyrics := strings.TrimSpace(jtext(data["lyrics"])); lyrics != "" {
+			c.reply("🎤 " + artist + " — " + title + "\n\n" + clampText(lyrics, 3800))
+			return
+		}
 	}
-	lyrics := strings.TrimSpace(jtext(data["lyrics"]))
-	if lyrics == "" {
-		c.reply("🎤 No encontré la letra de esa canción.")
-		return
+
+	// Respaldo: buscador de letras de la API de YOSOYYO.
+	res, err := yosoJSON("/api/lyrics", map[string]string{"q": artist + " " + title}, 90*time.Second)
+	if err == nil {
+		found := jm(res)
+		lyrics := strings.TrimSpace(jtext(found["lyrics"]))
+		if lyrics != "" {
+			name := firstText(jtext(found["title"]), title)
+			who := firstText(jtext(found["artist"]), artist)
+			c.reply("🎤 " + who + " — " + name + "\n\n" + clampText(lyrics, 3800))
+			return
+		}
 	}
-	c.reply("🎤 " + artist + " — " + title + "\n\n" + clampText(lyrics, 3800))
+	c.reply("🎤 No encontré la letra de «" + title + "» de " + artist + ".")
 }
 
 func (c *msgCtx) cmdDeporte() {
