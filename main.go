@@ -17,6 +17,9 @@
 //	AI_MODEL         modelo por defecto (por defecto glm-4.5-air)
 //	AI_MODELS        modelos permitidos, separados por coma
 //	AI_DAILY_LIMIT   usos de .ai por usuario y día (por defecto 30)
+//	AUTO_UPDATE      on u off: instala sola la última release (por defecto on)
+//	UPDATE_INTERVAL  horas entre comprobaciones de versión (por defecto 6)
+//	GITHUB_TOKEN     token de solo lectura si el repositorio es privado
 package main
 
 import (
@@ -72,8 +75,14 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.7.0"
+	botVersion = "1.8.0"
 	githubRepo = "autoaicode/Botgo"
+
+	// Actualizaciones: al arrancar se revisa la última release y luego cada
+	// UPDATE_INTERVAL horas. Si hay una nueva, se descarga el binario ya
+	// compilado (no hace falta Go ni git) y el bot se reinicia solo.
+	updateCheckEvery = 6 * time.Hour
+	updateFirstCheck = 90 * time.Second
 
 	// Rendimiento: mensajes procesados en paralelo y tamaño de la cola.
 	workerCount = 8
@@ -123,6 +132,10 @@ var (
 	// release sin autenticarse. En un repo público se deja vacío.
 	githubToken = strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
 
+	// Actualización automática (AUTO_UPDATE=off la desactiva).
+	autoUpdate  = !updateOff(envOr("AUTO_UPDATE", "on"))
+	updateEvery = time.Duration(envInt("UPDATE_INTERVAL", int(updateCheckEvery.Hours()))) * time.Hour
+
 	// Descargas concurrentes máximas (protege datos y CPU del teléfono).
 	downloadSem = make(chan struct{}, maxDownloads)
 
@@ -133,6 +146,9 @@ var (
 )
 
 func init() {
+	if updateEvery < time.Hour {
+		updateEvery = updateCheckEvery
+	}
 	for _, p := range prefixes {
 		if p < 128 {
 			prefixFast[p] = true
@@ -258,6 +274,10 @@ func main() {
 			fatal("no se pudo conectar con WhatsApp: %v", err)
 		}
 	}
+
+	// Actualización automática: revisa la última release de GitHub y, si hay
+	// una nueva, instala el binario y se reinicia solo (sin Go ni git).
+	startAutoUpdater(app)
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
@@ -886,6 +906,8 @@ func (app *App) initCommands() {
 		desc: "Latencia y estado del bot", cat: "General", run: (*msgCtx).cmdPing})
 	add(&command{name: "update", aliases: []string{"actualizar"}, usage: ".update",
 		desc: "Actualiza el bot a la última versión", cat: "General", ownerOnly: true, run: (*msgCtx).cmdUpdate})
+	add(&command{name: "version", aliases: []string{"ver", "acerca", "about"}, usage: ".version",
+		desc: "Versión del bot y estado de las actualizaciones", cat: "General", run: (*msgCtx).cmdVersion})
 
 	// Stickers y utilidades
 	add(&command{name: "sticker", aliases: []string{"s", "stiker"}, usage: ".sticker (responde a una imagen o video)",
@@ -1233,6 +1255,53 @@ func (c *msgCtx) cmdPing() {
 	))
 }
 
+func (c *msgCtx) cmdVersion() {
+	checked, latest, lastErr, applied := updStatus.get()
+
+	// Si nadie ha consultado GitHub todavía (nadie llamó a .update y el
+	// comprobador automático aún no arrancó), se consulta ahora sin bloquear
+	// mucho: son 8 segundos de margen.
+	if checked.IsZero() {
+		tag, _, _, err := fetchLatestRelease(8 * time.Second)
+		updStatus.set(tag, err)
+		checked, latest, lastErr, applied = updStatus.get()
+	}
+
+	server := "sin consultar"
+	switch {
+	case lastErr != "":
+		server = "no pude consultar GitHub (" + clampText(lastErr, 90) + ")"
+	case latest != "" && isNewerVersion(latest, botVersion):
+		server = latest + " — hay una nueva"
+	case latest != "":
+		server = latest + " — al día"
+	}
+
+	auto := fmt.Sprintf("activada, revisa cada %.0f h", updateEvery.Hours())
+	if !autoUpdate {
+		auto = "desactivada (AUTO_UPDATE=off)"
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "🤖 *%s* v%s\n\n", botName, botVersion)
+	fmt.Fprintf(&sb, "• Plataforma: %s/%s\n", runtime.GOOS, runtime.GOARCH)
+	fmt.Fprintf(&sb, "• Compilado con: %s\n", runtime.Version())
+	fmt.Fprintf(&sb, "• Encendido: %s\n", formatUptime(time.Since(startTime)))
+	fmt.Fprintf(&sb, "• Versión en GitHub: %s\n", server)
+	fmt.Fprintf(&sb, "• Actualización automática: %s\n", auto)
+	if !checked.IsZero() {
+		fmt.Fprintf(&sb, "• Última comprobación: %s\n", checked.Format("02/01/2006 15:04"))
+	}
+	if applied != "" {
+		fmt.Fprintf(&sb, "• Última instalada sola: %s\n", applied)
+	}
+	fmt.Fprintf(&sb, "• Repositorio: github.com/%s\n", githubRepo)
+	if latest != "" && isNewerVersion(latest, botVersion) {
+		fmt.Fprintf(&sb, "\n⬆️ Escribe *%supdate* para actualizar ya.", string(prefixes[0]))
+	}
+	c.reply(sb.String())
+}
+
 func (c *msgCtx) cmdUpdate() {
 	if owner != "" && !isOwnerJID(c.sender) {
 		c.reply("⛔ Solo el dueño del bot puede actualizarlo.")
@@ -1343,100 +1412,29 @@ func releaseAssetName() string {
 // binario ya compilado de la última release y se reinicia con él. No necesita
 // git, ni Go, ni instalar dependencias.
 func (c *msgCtx) updateFromRelease() {
-	exe, err := os.Executable()
-	if err != nil {
-		c.reply("❌ No pude localizar el ejecutable: " + err.Error())
-		return
-	}
-	if real, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = real
-	}
-
-	req, err := githubRequest("https://api.github.com/repos/" + githubRepo + "/releases/latest")
+	exe, err := selfExecutable()
 	if err != nil {
 		c.reply("❌ " + err.Error())
 		return
 	}
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+
+	tag, assetName, assetURL, err := fetchLatestRelease(30 * time.Second)
 	if err != nil {
-		c.reply("❌ No pude consultar GitHub: " + err.Error())
+		updStatus.set("", err)
+		c.reply("❌ " + err.Error())
 		return
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		c.reply(fmt.Sprintf("❌ GitHub respondió HTTP %d. Si el repositorio es privado, define `GITHUB_TOKEN`.", resp.StatusCode))
-		return
-	}
-	var rel ghRelease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
-		c.reply("❌ No pude leer la respuesta de GitHub: " + err.Error())
-		return
-	}
-	tag := strings.TrimSpace(rel.TagName)
-	if tag == "" {
-		c.reply("⚠️ Todavía no hay ninguna versión publicada en GitHub.")
-		return
-	}
-	if strings.TrimPrefix(tag, "v") == botVersion {
+	updStatus.set(tag, nil)
+	if !isNewerVersion(tag, botVersion) {
 		c.reply(fmt.Sprintf("✅ Ya estás en la versión más reciente (v%s).", botVersion))
 		return
 	}
 
-	want := releaseAssetName()
-	assetURL := ""
-	for _, a := range rel.Assets {
-		if a.Name == want {
-			assetURL = fmt.Sprintf("https://api.github.com/repos/%s/releases/assets/%d", githubRepo, a.ID)
-			break
-		}
-	}
-	if assetURL == "" {
-		c.reply(fmt.Sprintf("⚠️ La versión %s no tiene binario para *%s/%s*.\nCompílalo con Go o usa otro servidor.", tag, runtime.GOOS, runtime.GOARCH))
-		return
-	}
-
-	c.reply("📥 Descargando " + tag + " (" + want + ")...")
-
-	dlReq, err := githubRequest(assetURL)
-	if err != nil {
-		c.reply("❌ " + err.Error())
-		return
-	}
-	dlReq.Header.Set("Accept", "application/octet-stream")
-
-	resp, err = (&http.Client{Timeout: 10 * time.Minute}).Do(dlReq)
-	if err != nil {
-		c.reply("❌ No pude descargar el binario: " + err.Error())
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		c.reply(fmt.Sprintf("❌ GitHub respondió HTTP %d al descargar el binario.", resp.StatusCode))
-		return
-	}
+	c.reply("📥 Descargando " + tag + " (" + assetName + ")...")
 
 	tmp := exe + ".new"
-	f, err := os.Create(tmp)
-	if err != nil {
-		c.reply("❌ No pude escribir junto al ejecutable: " + err.Error())
-		return
-	}
-	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, 200<<20))
-	closeErr := f.Close()
-	if copyErr == nil {
-		copyErr = closeErr
-	}
-	if copyErr != nil || n == 0 {
-		_ = os.Remove(tmp)
-		if copyErr == nil {
-			copyErr = errors.New("la descarga quedó vacía")
-		}
-		c.reply("❌ Error al guardar el binario: " + copyErr.Error())
-		return
-	}
-	if err := os.Chmod(tmp, 0o755); err != nil {
-		_ = os.Remove(tmp)
-		c.reply("❌ No pude dar permisos al binario: " + err.Error())
+	if err := downloadReleaseAsset(assetURL, tmp); err != nil {
+		c.reply("❌ " + err.Error())
 		return
 	}
 	if err := os.Rename(tmp, exe); err != nil {
@@ -1444,6 +1442,7 @@ func (c *msgCtx) updateFromRelease() {
 		c.reply("❌ No pude reemplazar el ejecutable: " + err.Error())
 		return
 	}
+	updStatus.markApplied(tag)
 
 	c.reply(fmt.Sprintf("✅ Actualizado a %s.\n\n♻️ Reiniciando el bot...", tag))
 	time.Sleep(500 * time.Millisecond)
@@ -1452,6 +1451,275 @@ func (c *msgCtx) updateFromRelease() {
 		return
 	}
 	os.Exit(0)
+}
+
+// ───────────────────── Actualización automática ─────────────────────
+
+// updateStatus recuerda la última consulta a GitHub para que .version pueda
+// mostrarla sin volver a llamar a la API.
+type updateStatus struct {
+	mu      sync.RWMutex
+	checked time.Time
+	latest  string
+	err     string
+	applied string
+}
+
+var updStatus = &updateStatus{}
+
+func (s *updateStatus) set(tag string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.checked = time.Now()
+	s.latest = tag
+	if err != nil {
+		s.err = err.Error()
+	} else {
+		s.err = ""
+	}
+}
+
+func (s *updateStatus) markApplied(tag string) {
+	s.mu.Lock()
+	s.applied = tag
+	s.mu.Unlock()
+}
+
+func (s *updateStatus) get() (time.Time, string, string, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.checked, s.latest, s.err, s.applied
+}
+
+// updateOff interpreta AUTO_UPDATE=off/no/false/0.
+func updateOff(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "0", "off", "no", "false", "nunca", "never":
+		return true
+	}
+	return false
+}
+
+// fetchLatestRelease devuelve la etiqueta de la última release, el nombre del
+// binario de este sistema y su URL de descarga.
+func fetchLatestRelease(timeout time.Duration) (tag, assetName, assetURL string, err error) {
+	req, err := githubRequest("https://api.github.com/repos/" + githubRepo + "/releases/latest")
+	if err != nil {
+		return "", "", "", err
+	}
+	resp, err := (&http.Client{Timeout: timeout}).Do(req)
+	if err != nil {
+		return "", "", "", errors.New("no pude consultar GitHub: " + err.Error())
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return "", "", "", errors.New("no hay releases publicadas (o el repo es privado y falta GITHUB_TOKEN)")
+	default:
+		return "", "", "", fmt.Errorf("GitHub respondió HTTP %d. Si el repositorio es privado, define `GITHUB_TOKEN`.", resp.StatusCode)
+	}
+
+	var rel ghRelease
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
+		return "", "", "", errors.New("no pude leer la respuesta de GitHub: " + err.Error())
+	}
+	tag = strings.TrimSpace(rel.TagName)
+	if tag == "" {
+		return "", "", "", errors.New("la última release no tiene etiqueta")
+	}
+
+	want := releaseAssetName()
+	for _, a := range rel.Assets {
+		if a.Name == want {
+			u := fmt.Sprintf("https://api.github.com/repos/%s/releases/assets/%d", githubRepo, a.ID)
+			return tag, want, u, nil
+		}
+	}
+	return tag, want, "", fmt.Errorf("la versión %s no trae binario para %s/%s", tag, runtime.GOOS, runtime.GOARCH)
+}
+
+// downloadReleaseAsset baja el binario de la release a dst con permisos de
+// ejecución. Se limita a 200 MB por si la respuesta viniera mal.
+func downloadReleaseAsset(assetURL, dst string) error {
+	req, err := githubRequest(assetURL)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/octet-stream")
+
+	resp, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
+	if err != nil {
+		return errors.New("no pude descargar el binario: " + err.Error())
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GitHub respondió HTTP %d al descargar el binario", resp.StatusCode)
+	}
+
+	f, err := os.Create(dst)
+	if err != nil {
+		return errors.New("no pude escribir junto al ejecutable: " + err.Error())
+	}
+	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, 200<<20))
+	closeErr := f.Close()
+	if copyErr == nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil || n == 0 {
+		_ = os.Remove(dst)
+		if copyErr == nil {
+			copyErr = errors.New("la descarga quedó vacía")
+		}
+		return errors.New("error al guardar el binario: " + copyErr.Error())
+	}
+	if err := os.Chmod(dst, 0o755); err != nil {
+		_ = os.Remove(dst)
+		return errors.New("no pude dar permisos al binario: " + err.Error())
+	}
+	return nil
+}
+
+// selfExecutable devuelve la ruta real del binario en ejecución. Con `go run`
+// vive en una carpeta temporal, así que no se puede reemplazar en caliente.
+func selfExecutable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", errors.New("no pude localizar el ejecutable: " + err.Error())
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	if strings.Contains(filepath.ToSlash(exe), "go-build") {
+		return "", errors.New("estoy corriendo con `go run`, así que no puedo reemplazarme solo")
+	}
+	return exe, nil
+}
+
+// isNewerVersion compara etiquetas tipo v1.8.0 contra botVersion.
+func isNewerVersion(remote, local string) bool {
+	r, l := parseVersion(remote), parseVersion(local)
+	if len(r) == 0 || len(l) == 0 {
+		return strings.TrimPrefix(strings.TrimSpace(remote), "v") != strings.TrimSpace(local)
+	}
+	for i := 0; i < len(r) || i < len(l); i++ {
+		var a, b int
+		if i < len(r) {
+			a = r[i]
+		}
+		if i < len(l) {
+			b = l[i]
+		}
+		if a != b {
+			return a > b
+		}
+	}
+	return false
+}
+
+func parseVersion(v string) []int {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	if v == "" {
+		return nil
+	}
+	out := make([]int, 0, 3)
+	for _, part := range strings.Split(v, ".") {
+		n, err := strconv.Atoi(strings.TrimFunc(part, func(r rune) bool { return r < '0' || r > '9' }))
+		if err != nil {
+			return nil
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// autoUpdateOnce consulta la última release y, si es más nueva que esta
+// compilación, la instala y reinicia el bot con ella.
+func autoUpdateOnce() (tag string, applied bool, err error) {
+	exe, err := selfExecutable()
+	if err != nil {
+		return "", false, err
+	}
+	tag, assetName, assetURL, err := fetchLatestRelease(30 * time.Second)
+	if err != nil {
+		return "", false, err
+	}
+	updStatus.set(tag, nil)
+	if !isNewerVersion(tag, botVersion) {
+		return tag, false, nil
+	}
+	if assetURL == "" {
+		return tag, false, fmt.Errorf("la versión %s no trae binario para %s/%s", tag, runtime.GOOS, runtime.GOARCH)
+	}
+
+	fmt.Printf("⬆️  Versión nueva: %s (actual v%s). Descargando %s...\n", tag, botVersion, assetName)
+	tmp := exe + ".new"
+	if err := downloadReleaseAsset(assetURL, tmp); err != nil {
+		return tag, false, err
+	}
+	if err := os.Rename(tmp, exe); err != nil {
+		_ = os.Remove(tmp)
+		return tag, false, errors.New("no pude reemplazar el ejecutable: " + err.Error())
+	}
+	updStatus.markApplied(tag)
+	if err := restartSelf(exe); err != nil {
+		return tag, false, errors.New("quedó instalada, pero no pude reiniciar solo (reinicia a mano): " + err.Error())
+	}
+	return tag, true, nil
+}
+
+// startAutoUpdater revisa la última release al arrancar y cada UPDATE_INTERVAL
+// horas. Si hay una nueva, la instala, avisa al dueño y se reinicia solo.
+func startAutoUpdater(app *App) {
+	if !autoUpdate {
+		fmt.Println("🔕 Actualización automática desactivada (AUTO_UPDATE=off).")
+		return
+	}
+	fmt.Printf("🔄 Actualización automática activa (revisa cada %.0f h).\n", updateEvery.Hours())
+
+	go func() {
+		// No se toca nada hasta que la sesión de WhatsApp esté conectada: en
+		// una instalación nueva el bot puede estar pidiendo el código de
+		// vinculación y un reinicio ahí solo estorba.
+		for i := 0; i < 60 && (app.client == nil || !app.client.IsLoggedIn()); i++ {
+			time.Sleep(15 * time.Second)
+		}
+		time.Sleep(updateFirstCheck)
+		lastErr := ""
+		for {
+			tag, applied, err := autoUpdateOnce()
+			switch {
+			case applied:
+				notifyOwner(app, fmt.Sprintf("⬆️ *%s* se actualizó a %s.\n♻️ Reiniciando...", botName, tag))
+				fmt.Println("♻️  Reiniciando con la versión", tag)
+				time.Sleep(800 * time.Millisecond)
+				os.Exit(0)
+			case err != nil:
+				// Solo se avisa cuando el error cambia, para no spamear.
+				if err.Error() != lastErr {
+					lastErr = err.Error()
+					updStatus.set("", err)
+					fmt.Println("⚠️  Actualización automática:", err)
+					notifyOwner(app, "⚠️ No pude actualizar el bot: "+err.Error())
+				}
+			default:
+				lastErr = ""
+				fmt.Printf("✅ Al día: v%s es la última versión.\n", botVersion)
+			}
+			time.Sleep(updateEvery)
+		}
+	}()
+}
+
+// notifyOwner avisa al dueño por WhatsApp, si hay número configurado.
+func notifyOwner(app *App, text string) {
+	if owner == "" || app == nil || app.client == nil || !app.client.IsLoggedIn() {
+		return
+	}
+	if _, err := sendText(app.client, types.NewJID(owner, types.DefaultUserServer), text); err != nil {
+		fmt.Println("⚠️  No pude avisar al dueño:", err)
+	}
 }
 
 // ─────────────────────────── Comandos: multimedia ───────────────────────────

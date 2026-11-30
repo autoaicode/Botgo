@@ -140,6 +140,23 @@ habilitado por defecto). Mantén yt-dlp al día con `pip install -U "yt-dlp[defa
 TikTok cambian seguido. Para contenido privado de Facebook, exporta un `cookies.txt` y define
 `YTDLP_COOKIES=/ruta/al/cookies.txt`.
 
+### Actualización automática
+
+Al arrancar (a los 90 segundos) y después cada `UPDATE_INTERVAL` horas (6 por defecto) el bot
+consulta la última release de GitHub. Si es más nueva que la compilada, descarga el binario de su
+sistema (`botgo-linux-amd64`, `botgo-linux-arm64`, …), lo reemplaza, avisa al dueño por WhatsApp y
+se reinicia solo. No necesita Go, git ni permisos especiales: sirve igual en Termux y en hostings
+gratuitos donde no se puede instalar nada.
+
+- `AUTO_UPDATE=off` lo desactiva (entonces solo queda `.update` a mano).
+- `UPDATE_INTERVAL=12` cambia la frecuencia, en horas.
+- `OWNER_NUMBER` recibe el aviso de actualización; sin él se actualiza en silencio.
+- Los errores (sin internet, repo privado sin `GITHUB_TOKEN`, binario del sistema no publicado) van
+  al log y solo se avisan al dueño cuando el mensaje cambia, para no spamear.
+- Con `go run` no puede reemplazarse a sí mismo (el ejecutable es temporal); compila con
+  `go build -o botgo .`. Si ya está en la última versión no hace nada.
+- `.version` (`.ver`) muestra la versión, la plataforma, la última comprobación y si hay una nueva.
+
 ### Actualizar en Termux
 
 Desde WhatsApp con `.update` (hace `git pull`, recompila y se reinicia solo) o a mano:
@@ -173,6 +190,7 @@ Prefijos aceptados por defecto: `.` `!` `/` `#` (cambiable con `PREFIX`).
 | `.menu [página]` | Menú paginado por categorías |
 | `.help <comando>` | Descripción, uso, alias y permisos |
 | `.ping` | Latencia de envío, uptime, versión y estado |
+| `.version` (`.ver`) | Versión, plataforma, uptime y estado de las actualizaciones |
 | `.update` | Con Go: `git pull` y recompila. Sin Go (hosting): baja el binario de la última release y reinicia (solo dueño si hay `OWNER_NUMBER`) |
 
 ### Multimedia y utilidades
@@ -379,7 +397,9 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 | `AI_MODEL`     | `glm-4.5-air` | Modelo por defecto |
 | `AI_MODELS`    | `glm-4.5-air,glm-4.6` | Modelos permitidos (allowlist) |
 | `AI_DAILY_LIMIT` | `30`      | Usos de `.ai` por usuario y día |
-| `GITHUB_TOKEN` | —           | Token de solo lectura para que `.update` baje la release si el repo es privado |
+| `AUTO_UPDATE`  | `on`        | `off` desactiva la actualización automática desde las releases |
+| `UPDATE_INTERVAL` | `6`      | Horas entre comprobaciones de versión |
+| `GITHUB_TOKEN` | —           | Token de solo lectura para que `.update` y la actualización automática bajen la release si el repo es privado |
 | `YTDLP_PATH`   | `yt-dlp`    | Ruta o nombre del binario de yt-dlp |
 | `YTDLP_COOKIES` | —          | Ruta a un `cookies.txt` (Facebook/TikTok privados) |
 
