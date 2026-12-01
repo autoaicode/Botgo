@@ -7,7 +7,7 @@
 // Variables de entorno opcionales:
 //
 //	PHONE            número con código de país, solo dígitos (evita la pregunta)
-//	PREFIX           prefijo(s) de comandos (por defecto ".!/#")
+//	PREFIX           prefijo(s) de comandos, solo # / ! (por defecto "#/!")
 //	DB_PATH          archivo de sesión SQLite (por defecto sessions/botgo.db)
 //	OWNER_NUMBER     número del dueño (obligatorio para .update restringido)
 //	LOG_LEVEL        DEBUG, INFO, WARN o ERROR (por defecto ERROR)
@@ -42,6 +42,7 @@ import (
 	"fmt"
 	"html"
 	"image"
+	"image/color"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
@@ -112,6 +113,14 @@ const (
 	maxVideoDur     = 15 * time.Minute
 	downloadTimeout = 5 * time.Minute
 	maxDownloads    = 2
+
+	// Prefijos válidos. Solo se aceptan estos caracteres: así un PREFIX mal
+	// escrito nunca convierte un texto normal ("mping") en comando.
+	defaultPrefixes = "#/!"
+
+	// Caracteres que se descartan alrededor del prefijo y del comando, para
+	// aceptar tanto "#ping" como "# ping".
+	trimSpaceChars = " \t\r\n\u00a0"
 )
 
 var (
@@ -121,7 +130,7 @@ var (
 	owner    = digitsOnly(os.Getenv("OWNER_NUMBER"))
 	dbPath   = envOr("DB_PATH", filepath.Join(sessionDir, "botgo.db"))
 	logLevel = envOr("LOG_LEVEL", "ERROR")
-	prefixes = []rune(envOr("PREFIX", ".!/#"))
+	prefixes = parsePrefixes(envOr("PREFIX", defaultPrefixes))
 	warnMax  = envInt("WARN_LIMIT", 3)
 
 	aiKey        = strings.TrimSpace(os.Getenv("AI_API_KEY"))
@@ -703,6 +712,9 @@ func (app *App) onEvent(evt any) {
 				app.media.put(v.Info.ID, m)
 			}
 		}
+		if strings.EqualFold(logLevel, "DEBUG") {
+			fmt.Printf("🔎 %s · %s: %q\n", v.Info.Chat, v.Info.Sender, messageText(v.Message))
+		}
 		select {
 		case jobs <- v:
 		case <-time.After(time.Second):
@@ -710,6 +722,11 @@ func (app *App) onEvent(evt any) {
 		}
 
 	case *events.GroupInfo:
+		// Si acaban de meter el bot en el grupo, se activa ahí: así responde
+		// desde el primer mensaje aunque antes estuviera desactivado.
+		if app.botJoined(v) {
+			app.changeState(v.JID, func(s *groupState) { s.activo = true })
+		}
 		if len(v.Join) > 0 {
 			go app.welcomeJoin(v)
 		}
@@ -745,7 +762,9 @@ func (app *App) handleMessage(evt *events.Message) {
 		return
 	}
 	chat := info.Chat
-	if chat.String() == "status@broadcast" || chat.Server == types.BroadcastServer {
+	// Canales, difusiones y estados no admiten respuestas: se ignoran sin
+	// llenar el log con "no se pudo enviar respuesta".
+	if !repliableChat(chat) {
 		return
 	}
 
@@ -763,7 +782,7 @@ func (app *App) handleMessage(evt *events.Message) {
 	}
 	c.reply = c.sendText
 
-	isGroup := chat.Server == types.GroupServer
+	isGroup := chat.Server == types.GroupServer || strings.HasSuffix(chat.String(), "@g.us")
 	if isGroup {
 		c.state = app.getState(chat)
 	}
@@ -777,23 +796,24 @@ func (app *App) handleMessage(evt *events.Message) {
 		return
 	}
 
-	runes := []rune(text)
-	isCmd := len(runes) >= 2 && isPrefix(runes[0])
-
-	if !isCmd {
+	// Solo son comandos los mensajes que empiezan con un prefijo válido
+	// (#, / o !). Cualquier otro texto se trata como conversación.
+	runes := []rune(strings.TrimLeft(text, trimSpaceChars))
+	if len(runes) == 0 || !isPrefix(runes[0]) {
 		if r, ok := app.autoReplyFind(chat, text); ok && strings.TrimSpace(text) != "" {
 			c.reply(r)
 		}
 		return
 	}
 
-	rest := string(runes[1:])
-	cmdName := rest
-	if i := strings.IndexByte(rest, ' '); i >= 0 {
-		cmdName = rest[:i]
+	// El prefijo puede venir separado del comando: "# ping" es igual que "#ping".
+	rest := strings.TrimLeft(string(runes[1:]), trimSpaceChars)
+	cmdName, args := rest, ""
+	if i := strings.IndexAny(rest, trimSpaceChars); i >= 0 {
+		cmdName, args = rest[:i], strings.TrimSpace(rest[i+1:])
 	}
-	c.args = strings.TrimSpace(rest[len(cmdName):])
-	c.cmd = strings.ToLower(strings.TrimSpace(cmdName))
+	c.cmd = strings.ToLower(cmdName)
+	c.args = strings.TrimSpace(args)
 	if c.cmd == "" || strings.ContainsAny(c.cmd, "\n\t") {
 		return
 	}
@@ -910,7 +930,7 @@ func (app *App) initCommands() {
 	add(&command{name: "help", aliases: []string{"ayuda"}, usage: ".help <comando>",
 		desc: "Detalle y uso de un comando", cat: "General", run: (*msgCtx).cmdHelp})
 	add(&command{name: "ping", aliases: []string{"pong"}, usage: ".ping",
-		desc: "Latencia y estado del bot", cat: "General", run: (*msgCtx).cmdPing})
+		desc: "Latencia, estado del bot y batería", cat: "General", run: (*msgCtx).cmdPing})
 	add(&command{name: "update", aliases: []string{"actualizar"}, usage: ".update",
 		desc: "Actualiza el bot a la última versión", cat: "General", ownerOnly: true, run: (*msgCtx).cmdUpdate})
 	add(&command{name: "version", aliases: []string{"ver", "acerca", "about"}, usage: ".version",
@@ -919,6 +939,12 @@ func (app *App) initCommands() {
 	// Stickers y utilidades
 	add(&command{name: "sticker", aliases: []string{"s", "stiker"}, usage: ".sticker (responde a una imagen o video)",
 		desc: "Convierte imagen o video en sticker", cat: "Multimedia", run: (*msgCtx).cmdSticker})
+	add(&command{name: "audiosticker", aliases: []string{"stikeraudio", "stickeraudio", "figurinhasom", "saudio"}, usage: ".audiosticker",
+		desc: "Crea un sticker de 512×512 con audio (máx. 25 s): responde a un audio, con o sin imagen", cat: "Multimedia", run: (*msgCtx).cmdAudioSticker})
+	add(&command{name: "setaudiosticker", aliases: []string{"setstikeraudio", "setfigurinhasom"}, usage: ".setaudiosticker <paquete> [autor]",
+		desc: "Configura el paquete y el autor del audio sticker", cat: "Multimedia", run: (*msgCtx).cmdSetAudioSticker})
+	add(&command{name: "audio", aliases: []string{"album", "cancion", "canción", "mp3b", "disco"}, usage: ".audio <texto o enlace>",
+		desc: "Baja un audio (YouTube) y lo envía como sticker animado de 512×512", cat: "Multimedia", run: (*msgCtx).cmdAudio})
 	add(&command{name: "play", aliases: []string{"mp3", "audio", "song", "yt", "ytmp3"}, usage: ".play <texto o enlace>",
 		desc: "Descarga audio MP3 (YouTube/TikTok/Facebook)", cat: "Descargas", run: (*msgCtx).cmdPlay})
 	add(&command{name: "video", aliases: []string{"mp4", "dl", "ytmp4"}, usage: ".video <enlace> [360|480|720]",
@@ -1266,14 +1292,18 @@ func (c *msgCtx) cmdPing() {
 		return
 	}
 	latency := time.Since(start)
-	c.reply(fmt.Sprintf(
+	sb := fmt.Sprintf(
 		"🏓 *Pong!*\n\n• Latencia: *%d ms*\n• Uptime: *%s*\n• Versión: *v%s*\n• Conexión: *%s*\n• Go: *%s*",
 		latency.Milliseconds(),
 		formatUptime(time.Since(startTime)),
 		botVersion,
 		conexion(c.client),
 		runtime.Version(),
-	))
+	)
+	if bat := batteryLine(); bat != "" {
+		sb += "\n" + bat
+	}
+	c.reply(sb)
 }
 
 func (c *msgCtx) cmdVersion() {
@@ -1308,7 +1338,7 @@ func (c *msgCtx) cmdVersion() {
 	fmt.Fprintf(&sb, "• Plataforma: %s/%s\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(&sb, "• Compilado con: %s\n", runtime.Version())
 	fmt.Fprintf(&sb, "• Encendido: %s\n", formatUptime(time.Since(startTime)))
-	fmt.Fprintf(&sb, "• Versión en GitHub: %s\n", server)
+	fmt.Fprintf(&sb, "• Versión: %s\n", server)
 	fmt.Fprintf(&sb, "• Actualización automática: %s\n", auto)
 	if !checked.IsZero() {
 		fmt.Fprintf(&sb, "• Última comprobación: %s\n", checked.Format("02/01/2006 15:04"))
@@ -1316,7 +1346,6 @@ func (c *msgCtx) cmdVersion() {
 	if applied != "" {
 		fmt.Fprintf(&sb, "• Última instalada sola: %s\n", applied)
 	}
-	fmt.Fprintf(&sb, "• Repositorio: github.com/%s\n", githubRepo)
 	if latest != "" && isNewerVersion(latest, botVersion) {
 		fmt.Fprintf(&sb, "\n⬆️ Escribe *%supdate* para actualizar ya.", string(prefixes[0]))
 	}
@@ -1745,6 +1774,18 @@ func notifyOwner(app *App, text string) {
 
 // ─────────────────────────── Comandos: multimedia ───────────────────────────
 
+func (c *msgCtx) cmdAudio() {
+	arg := strings.TrimSpace(c.args)
+	if arg == "" {
+		c.reply("🔊 Uso: *audio <texto o enlace>*")
+		c.reply("Envía un enlace directo a MP3/M4A/OGG/Opus/WAV/FLAC/AAC o texto para buscar en YouTube.")
+		return
+	}
+
+	c.reply("🔄 Buscando audio...")
+	c.downloadMedia(false)
+}
+
 func (c *msgCtx) cmdSticker() {
 	var imgMsg *waE2E.ImageMessage
 	var vidMsg *waE2E.VideoMessage
@@ -1810,6 +1851,36 @@ func (c *msgCtx) cmdSticker() {
 	}
 }
 
+func makeAudioSticker(src image.Image) ([]byte, error) {
+	const size = 512
+
+	scale := math.Min(float64(size)/float64(src.Bounds().Dx()), float64(size)/float64(src.Bounds().Dy()))
+	nw, nh := int(math.Round(float64(src.Bounds().Dx())*scale)), int(math.Round(float64(src.Bounds().Dy())*scale))
+	if nw < 1 {
+		nw = 1
+	}
+	if nh < 1 {
+		nh = 1
+	}
+	offX, offY := (size-nw)/2, (size-nh)/2
+
+	canvas := image.NewRGBA(image.Rect(0, 0, size, size))
+	draw.CatmullRom.Scale(canvas, image.Rect(offX, offY, offX+nw, offY+nh), src, src.Bounds(), draw.Over, nil)
+
+	half := make([]byte, size*size*4)
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			i := (y*size + x) * 4
+			r, g, b, a := canvas.At(x, y).RGBA()
+			half[i] = byte(r >> 8)
+			half[i+1] = byte(g >> 8)
+			half[i+2] = byte(b >> 8)
+			half[i+3] = byte(a >> 8)
+		}
+	}
+	return half, nil
+}
+
 func makeSticker(src image.Image) ([]byte, error) {
 	const size = 512
 	b := src.Bounds()
@@ -1849,6 +1920,367 @@ func makeSticker(src image.Image) ([]byte, error) {
 		}
 	}
 	return out, nil
+}
+
+// audioSession almacena la configuración del creador del sticker en memoria.
+type audioSession struct {
+	packname string
+	author   string
+}
+
+var (
+	audioSessionsMu sync.Mutex
+	audioSessions   = make(map[string]*audioSession) // clave: chat.JID.String()
+)
+
+// cmdSetAudioSticker guarda en memoria el nombre del paquete y del autor del
+// sticker de audio para reutilizarlos con .audiosticker. Sin argumentos muestra
+// la sesión actual.
+func (c *msgCtx) cmdSetAudioSticker() {
+	fields := strings.Fields(strings.TrimSpace(c.args))
+	if len(fields) == 0 {
+		audioSessionsMu.Lock()
+		s, ok := audioSessions[c.chat.String()]
+		audioSessionsMu.Unlock()
+		if !ok || s == nil {
+			c.reply("🎨 No hay sesión de Audio Sticker guardada.\nUso: *" + string(prefixes[0]) + "setaudiosticker <paquete> [autor]*")
+			return
+		}
+		c.reply("🎨 Audio Sticker: paquete *" + clampText(s.packname, 40) + "* por *" + clampText(s.author, 30) + "*")
+		return
+	}
+
+	author := "Botgo"
+	if len(fields) > 1 {
+		author = strings.Join(fields[1:], " ")
+	}
+	audioSessionsMu.Lock()
+	audioSessions[c.chat.String()] = &audioSession{packname: fields[0], author: author}
+	audioSessionsMu.Unlock()
+	c.reply("✅ Audio Sticker configurado: paquete *" + clampText(fields[0], 40) + "* por *" + clampText(author, 30) + "*")
+}
+
+// audioStickerSession devuelve la sesión del chat actual y la completa con los
+// valores por defecto si faltan datos.
+func (c *msgCtx) audioStickerSession() audioSession {
+	audioSessionsMu.Lock()
+	defer audioSessionsMu.Unlock()
+	s, ok := audioSessions[c.chat.String()]
+	if !ok || s == nil {
+		s = &audioSession{}
+		audioSessions[c.chat.String()] = s
+	}
+	if s.packname == "" {
+		s.packname = botName
+	}
+	if s.author == "" {
+		s.author = "Botgo"
+	}
+	return *s
+}
+
+// quotedMessage devuelve el mensaje citado, si el bot todavía lo tiene en caché.
+func (c *msgCtx) quotedMessage() *waE2E.Message {
+	if c.evt == nil {
+		return nil
+	}
+	ci := contextInfo(c.evt.Message)
+	if ci == nil || ci.GetStanzaID() == "" {
+		return nil
+	}
+	return c.app.media.get(ci.GetStanzaID())
+}
+
+// findQuotedAudio busca el audio: primero en el mensaje citado y, si no hay
+// cita, en el propio mensaje. Sirve tanto para responder con un audio como para
+// responder a un audio con una imagen.
+func (c *msgCtx) findQuotedAudio() *waE2E.AudioMessage {
+	if m := c.quotedMessage(); m != nil && m.GetAudioMessage() != nil {
+		return m.GetAudioMessage()
+	}
+	if c.evt != nil && c.evt.Message != nil && c.evt.Message.GetAudioMessage() != nil {
+		return c.evt.Message.GetAudioMessage()
+	}
+	return nil
+}
+
+// downloadAudio baja el audio de un mensaje de WhatsApp.
+func (c *msgCtx) downloadAudio(m *waE2E.AudioMessage) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	return c.client.Download(ctx, m)
+}
+
+// findVisual busca la imagen o el video (citado o propio) que dará forma al
+// sticker y lo decodifica. Devuelve nil sin error si no hay nada visual.
+func (c *msgCtx) findVisual() (image.Image, error) {
+	msg := c.quotedMessage()
+	if msg == nil || (msg.GetImageMessage() == nil && msg.GetVideoMessage() == nil) {
+		if c.evt != nil {
+			msg = c.evt.Message
+		}
+	}
+	if msg == nil {
+		return nil, nil
+	}
+
+	var raw []byte
+	switch {
+	case msg.GetImageMessage() != nil:
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		data, err := c.client.Download(ctx, msg.GetImageMessage())
+		if err != nil {
+			return nil, err
+		}
+		raw = data
+	case msg.GetVideoMessage() != nil:
+		raw = msg.GetVideoMessage().GetJPEGThumbnail()
+		if len(raw) == 0 {
+			return nil, fmt.Errorf("el video no trae miniatura")
+		}
+	default:
+		return nil, nil
+	}
+
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	return img, nil
+}
+
+// defaultStickerCanvas es el fondo 512×512 que se usa cuando el usuario manda
+// solo el audio, sin imagen ni video.
+func defaultStickerCanvas() image.Image {
+	const size = 512
+	img := image.NewRGBA(image.Rect(0, 0, size, size))
+	for y := 0; y < size; y++ {
+		t := float64(y) / float64(size-1)
+		r := uint8(18 + 40*t)
+		g := uint8(24 + 90*t)
+		b := uint8(60 + 120*t)
+		for x := 0; x < size; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+		}
+	}
+	return img
+}
+
+// hasFFmpeg indica si ffmpeg está instalado en el sistema.
+func hasFFmpeg() bool {
+	_, err := exec.LookPath("ffmpeg")
+	return err == nil
+}
+
+// toOpus convierte cualquier audio al opus que envía WhatsApp, recortado a
+// 25 segundos como máximo.
+func toOpus(data []byte) ([]byte, error) {
+	bin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return nil, fmt.Errorf("ffmpeg no está instalado")
+	}
+
+	dir, err := os.MkdirTemp(downloadRoot(), "audio-opus-")
+	if err != nil {
+		if dir, err = os.MkdirTemp("", "audio-opus-"); err != nil {
+			return nil, err
+		}
+	}
+	defer os.RemoveAll(dir)
+
+	in := filepath.Join(dir, "entrada")
+	if err := os.WriteFile(in, data, 0o600); err != nil {
+		return nil, err
+	}
+	out := filepath.Join(dir, "salida.opus")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin,
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-i", in,
+		"-t", "25",
+		"-vn",
+		"-c:a", "libopus", "-b:a", "32k", "-ar", "48000", "-ac", "2",
+		"-f", "ogg",
+		out)
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(out)
+}
+
+// probeDurationFromData escribe los bytes en un temporal y usa ffprobe
+// (probeDuration) para sacar la duración real del audio.
+func probeDurationFromData(data []byte) float64 {
+	dir, err := os.MkdirTemp(downloadRoot(), "audio-dur-")
+	if err != nil {
+		if dir, err = os.MkdirTemp("", "audio-dur-"); err != nil {
+			return 0
+		}
+	}
+	defer os.RemoveAll(dir)
+
+	path := filepath.Join(dir, "audio.opus")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return 0
+	}
+	return probeDuration(path)
+}
+
+// stickerExif arma el EXIF que WhatsApp lee para mostrar el paquete y el autor.
+func stickerExif(packname, author string) []byte {
+	payload, err := json.Marshal(map[string]any{
+		"sticker": map[string]string{"packname": packname, "author": author},
+	})
+	if err != nil {
+		payload = []byte("{}")
+	}
+	header := []byte{
+		'I', 'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,
+		0x01, 0x00, 0x41, 0x57, 0x07, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	}
+	return append(header, payload...)
+}
+
+// applyStickerMetadata inserta el chunk EXIF con el paquete y el autor dentro
+// del WebP, que es de donde WhatsApp saca esos datos.
+func applyStickerMetadata(webp []byte, packname, author string) []byte {
+	if len(webp) < 12 || string(webp[0:4]) != "RIFF" || string(webp[8:12]) != "WEBP" {
+		return webp
+	}
+
+	exif := stickerExif(packname, author)
+	chunk := make([]byte, 0, 8+len(exif)+1)
+	chunk = append(chunk, 'E', 'X', 'I', 'F')
+	size := make([]byte, 4)
+	binary.LittleEndian.PutUint32(size, uint32(len(exif)))
+	chunk = append(chunk, size...)
+	chunk = append(chunk, exif...)
+	if len(exif)%2 == 1 {
+		chunk = append(chunk, 0)
+	}
+
+	out := make([]byte, 0, len(webp)+len(chunk))
+	out = append(out, webp[:12]...)
+	out = append(out, chunk...)
+	out = append(out, webp[12:]...)
+	binary.LittleEndian.PutUint32(out[4:8], uint32(len(out)-8))
+	return out
+}
+
+// sendStickerAndAudio sube el sticker y su audio y los envía: primero el
+// sticker y después la nota de voz respondiendo a él.
+func (c *msgCtx) sendStickerAndAudio(webp, audio []byte, secs float64) error {
+	c.delayOnce()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	respSticker, err := c.client.Upload(ctx, webp, whatsmeow.MediaImage)
+	if err != nil {
+		return fmt.Errorf("sticker: %w", err)
+	}
+	sticker := &waE2E.Message{StickerMessage: &waE2E.StickerMessage{
+		URL:           proto.String(respSticker.URL),
+		DirectPath:    proto.String(respSticker.DirectPath),
+		MediaKey:      respSticker.MediaKey,
+		FileEncSHA256: respSticker.FileEncSHA256,
+		FileSHA256:    respSticker.FileSHA256,
+		FileLength:    proto.Uint64(respSticker.FileLength),
+		Mimetype:      proto.String("image/webp"),
+		Width:         proto.Uint32(512),
+		Height:        proto.Uint32(512),
+		IsAnimated:    proto.Bool(false),
+	}}
+	sent, err := c.client.SendMessage(ctx, c.chat, sticker)
+	if err != nil {
+		return fmt.Errorf("sticker: %w", err)
+	}
+
+	respAudio, err := c.client.Upload(ctx, audio, whatsmeow.MediaAudio)
+	if err != nil {
+		return fmt.Errorf("audio: %w", err)
+	}
+	ci := &waE2E.ContextInfo{
+		StanzaID:      proto.String(string(sent.ID)),
+		QuotedMessage: sticker,
+	}
+	if c.client.Store != nil && c.client.Store.ID != nil {
+		ci.Participant = proto.String(c.client.Store.ID.String())
+	}
+	voice := &waE2E.Message{AudioMessage: &waE2E.AudioMessage{
+		URL:           proto.String(respAudio.URL),
+		DirectPath:    proto.String(respAudio.DirectPath),
+		MediaKey:      respAudio.MediaKey,
+		FileEncSHA256: respAudio.FileEncSHA256,
+		FileSHA256:    respAudio.FileSHA256,
+		FileLength:    proto.Uint64(respAudio.FileLength),
+		Mimetype:      proto.String("audio/ogg; codecs=opus"),
+		Seconds:       secondsPtr(secs),
+		PTT:           proto.Bool(true),
+		ContextInfo:   ci,
+	}}
+	if _, err := c.client.SendMessage(ctx, c.chat, voice); err != nil {
+		return fmt.Errorf("audio: %w", err)
+	}
+	return nil
+}
+
+// cmdAudioSticker crea el sticker de 512×512 y lo envía junto al audio citado
+// (convertido a opus, 25 s como máximo). El visual puede ser la imagen o el
+// video citado; si solo hay audio se usa un fondo por defecto.
+func (c *msgCtx) cmdAudioSticker() {
+	audioMsg := c.findQuotedAudio()
+	if audioMsg == nil {
+		c.reply("🎵 Responde a un audio (o mándalo con el comando) para crear el *Audio Sticker*.")
+		return
+	}
+	if audioMsg.GetFileLength() > 32<<20 {
+		c.reply("❌ El audio es muy grande (máximo 32 MB).")
+		return
+	}
+	if !hasFFmpeg() {
+		c.reply("❌ Falta *ffmpeg* para convertir el audio a opus (pkg install ffmpeg).")
+		return
+	}
+
+	img, err := c.findVisual()
+	if err != nil {
+		c.reply("❌ No pude leer la imagen del sticker: " + err.Error())
+		return
+	}
+
+	c.reply("🎨 Creando el sticker de audio...")
+
+	raw, err := c.downloadAudio(audioMsg)
+	if err != nil {
+		c.reply("❌ No pude descargar el audio: " + err.Error())
+		return
+	}
+
+	opus, err := toOpus(raw)
+	if err != nil {
+		c.reply("❌ No pude convertir el audio a opus: " + err.Error())
+		return
+	}
+
+	if img == nil {
+		img = defaultStickerCanvas()
+	}
+	webp, err := makeSticker(img)
+	if err != nil {
+		c.reply("❌ No pude crear el sticker: " + err.Error())
+		return
+	}
+
+	session := c.audioStickerSession()
+	webp = applyStickerMetadata(webp, session.packname, session.author)
+
+	if err := c.sendStickerAndAudio(webp, opus, probeDurationFromData(opus)); err != nil {
+		c.reply("❌ No pude enviar el sticker de audio: " + err.Error())
+	}
 }
 
 func (c *msgCtx) sendSticker(webp []byte) error {
@@ -6719,6 +7151,9 @@ func (c *msgCtx) delayOnce() {
 }
 
 func (c *msgCtx) sendText(text string) {
+	if !repliableChat(c.chat) {
+		return
+	}
 	c.delayOnce()
 	if _, err := sendText(c.client, c.chat, clampText(text, 6000)); err != nil {
 		fmt.Printf("⚠️  No se pudo enviar respuesta a %s: %v\n", c.chat, err)
@@ -6726,6 +7161,9 @@ func (c *msgCtx) sendText(text string) {
 }
 
 func (c *msgCtx) sendMention(text string, mentions []string) {
+	if !repliableChat(c.chat) {
+		return
+	}
 	c.delayOnce()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -6959,6 +7397,9 @@ func contextInfo(m *waE2E.Message) *waE2E.ContextInfo {
 	if v := m.GetVideoMessage(); v != nil {
 		return v.GetContextInfo()
 	}
+	if v := m.GetAudioMessage(); v != nil {
+		return v.GetContextInfo()
+	}
 	if v := m.GetDocumentMessage(); v != nil {
 		return v.GetContextInfo()
 	}
@@ -7073,6 +7514,46 @@ func restartSelf(bin string) error {
 	return cmd.Start()
 }
 
+// batteryLine lee el estado de la batería con la API de Termux
+// (paquete termux-api). Devuelve "" si no está disponible, así el comando
+// funciona igual fuera de Termux.
+func batteryLine() string {
+	bin, err := exec.LookPath("termux-battery-status")
+	if err != nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin).Output()
+	if err != nil {
+		return ""
+	}
+	var st struct {
+		Percentage int    `json:"percentage"`
+		Plugged    string `json:"plugged"`
+		Status     string `json:"status"`
+	}
+	if err := json.Unmarshal(out, &st); err != nil {
+		return ""
+	}
+
+	carga := "descargando"
+	if p := strings.ToUpper(st.Plugged); p != "" && p != "UNPLUGGED" {
+		carga = "cargando"
+	}
+	switch strings.ToUpper(st.Status) {
+	case "CHARGING":
+		carga = "cargando"
+	case "FULL":
+		carga = "cargando (llena)"
+	case "NOT_CHARGING":
+		carga = "conectada, sin cargar"
+	case "DISCHARGING":
+		carga = "descargando"
+	}
+	return fmt.Sprintf("• Batería: *%d%%* (%s)", st.Percentage, carga)
+}
+
 func conexion(client *whatsmeow.Client) string {
 	if client.IsConnected() && client.IsLoggedIn() {
 		return "en línea"
@@ -7086,6 +7567,48 @@ func isPrefix(r rune) bool {
 	}
 	for _, p := range prefixes {
 		if r == p {
+			return true
+		}
+	}
+	return false
+}
+
+// parsePrefixes deja solo los prefijos permitidos (#, / y !), sin repetidos.
+// Si PREFIX no trae ninguno válido se usan los de por defecto.
+func parsePrefixes(raw string) []rune {
+	out := make([]rune, 0, len(defaultPrefixes))
+	seen := make(map[rune]bool, len(defaultPrefixes))
+	for _, r := range raw {
+		if seen[r] || !strings.ContainsRune(defaultPrefixes, r) {
+			continue
+		}
+		seen[r] = true
+		out = append(out, r)
+	}
+	if len(out) == 0 {
+		return []rune(defaultPrefixes)
+	}
+	return out
+}
+
+// repliableChat indica si en el chat se puede responder: privados (incluidos
+// los que usan LID) y grupos. Canales, difusiones y estados quedan fuera.
+func repliableChat(j types.JID) bool {
+	switch j.Server {
+	case types.DefaultUserServer, types.GroupServer, "c.us", "lid":
+		return true
+	}
+	return false
+}
+
+// botJoined indica si acaban de agregar al propio bot al grupo.
+func (app *App) botJoined(v *events.GroupInfo) bool {
+	if len(v.Join) == 0 || app.client.Store.ID == nil {
+		return false
+	}
+	me := app.client.Store.ID.ToNonAD()
+	for _, j := range v.Join {
+		if sameUser(j, me) {
 			return true
 		}
 	}

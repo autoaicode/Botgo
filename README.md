@@ -181,7 +181,8 @@ segundos** antes de enviarse (el primer mensaje de cada respuesta; los avisos de
 `.update` salen sin esperar), para que el bot no conteste instantáneo como un robot de spam.
 Se ajusta en `minReplyDelay` / `maxReplyDelay`.
 
-Prefijos aceptados por defecto: `.` `!` `/` `#` (cambiable con `PREFIX`).
+Prefijos válidos: `#` `/` `!` (los únicos que acepta el bot). El prefijo puede ir pegado
+o separado del comando: `#ping` y `# ping` funcionan igual.
 
 ### General
 
@@ -393,7 +394,7 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 | Variable       | Por defecto | Descripción |
 |----------------|-------------|-------------|
 | `PHONE`        | —           | Número para la vinculación (obligatorio la primera vez) |
-| `PREFIX`       | `.!/#`      | Prefijos de comandos |
+| `PREFIX`       | `#/!`       | Prefijos de comandos (solo se aceptan `#`, `/` y `!`) |
 | `DB_PATH`      | `sessions/botgo.db` | Archivo de sesión SQLite |
 | `OWNER_NUMBER` | —           | Dueño del bot: restringe `.update` y cuenta como admin |
 | `LOG_LEVEL`    | `ERROR`     | `DEBUG`, `INFO`, `WARN` o `ERROR` |
