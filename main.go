@@ -83,7 +83,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.9.3"
+	botVersion = "1.9.4"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -7795,20 +7795,58 @@ func confirmsYes(s string) bool {
 	return false
 }
 
-// closeTermux cierra la app Termux (y con ella la sesión del bot). Fuera de
-// Termux no hace nada: el bot ya terminó con os.Exit.
+// closeTermux cierra la app Termux (y con ella la sesión del bot). Primero
+// escribe "exit" en la terminal (como si lo tecleara el usuario), que es lo que
+// cierra la sesión, y después insiste con el proceso de la app. Fuera de Termux
+// no hace nada: el bot ya terminó con os.Exit.
 func closeTermux() {
-	pid := termuxAppPID()
-	if pid > 1 {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
-		time.Sleep(500 * time.Millisecond)
-		_ = syscall.Kill(pid, syscall.SIGKILL)
-		return
-	}
-	if _, err := exec.LookPath("am"); err == nil && strings.Contains(os.Getenv("PREFIX"), "com.termux") {
-		if out, err := exec.Command("am", "force-stop", "com.termux").CombinedOutput(); err != nil {
-			depsLog("no se pudo cerrar Termux con am (%v): %s", err, clampText(strings.TrimSpace(string(out)), 200))
+	sendExitToTerminal(3)
+	time.Sleep(300 * time.Millisecond)
+
+	for i := 0; i < 3; i++ {
+		pid := termuxAppPID()
+		if pid <= 1 {
+			break
 		}
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+		time.Sleep(200 * time.Millisecond)
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	if termuxAppPID() > 1 && strings.Contains(os.Getenv("PREFIX"), "com.termux") {
+		if _, err := exec.LookPath("am"); err == nil {
+			if out, err := exec.Command("am", "force-stop", "com.termux").CombinedOutput(); err != nil {
+				depsLog("no se pudo cerrar Termux con am (%v): %s", err, clampText(strings.TrimSpace(string(out)), 200))
+			}
+		}
+	}
+}
+
+// sendExitToTerminal escribe "exit" en la terminal del bot: al salir la última
+// sesión, Termux se cierra. Se repite varias veces porque puede haber más de
+// una sesión abierta (el bot, la shell que lo lanzó, tmux...).
+func sendExitToTerminal(times int) {
+	seen := map[string]bool{}
+	for pid := os.Getpid(); pid > 1; pid = procParent(pid) {
+		link, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/0", pid))
+		if err != nil {
+			continue
+		}
+		link = strings.TrimSuffix(strings.TrimSpace(link), " (deleted)")
+		if !strings.HasPrefix(link, "/dev/pts/") || seen[link] {
+			continue
+		}
+		seen[link] = true
+		f, err := os.OpenFile(link, os.O_WRONLY, 0)
+		if err != nil {
+			continue
+		}
+		for i := 0; i < times; i++ {
+			fmt.Fprint(f, "exit\n")
+			time.Sleep(150 * time.Millisecond)
+		}
+		f.Close()
 	}
 }
 
