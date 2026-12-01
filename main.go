@@ -83,7 +83,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.9.7"
+	botVersion = "1.9.8"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -923,6 +923,10 @@ type msgCtx struct {
 	args    string
 	delayed bool
 	reply   func(string)
+
+	// progressID es el ID del primer mensaje de un comando largo (#update,
+	// #stop): el resto del flujo lo edita en vez de mandar mensajes sueltos.
+	progressID types.MessageID
 }
 
 func (app *App) initCommands() {
@@ -1372,13 +1376,13 @@ func (c *msgCtx) cmdUpdate() {
 		return
 	}
 
+	c.progressID = c.progress("🔄 Buscando la versión más reciente...")
+
 	root, err := os.Getwd()
 	if err != nil {
-		c.reply("❌ No pude obtener la carpeta del bot: " + err.Error())
+		c.say("❌ No pude obtener la carpeta del bot: " + err.Error())
 		return
 	}
-
-	c.reply("🔄 Buscando la versión más reciente...")
 
 	// En un hosting gratis no hay Go ni suelen dejar instalar nada. Si no se
 	// puede compilar, se baja el binario ya hecho de la última release.
@@ -1396,27 +1400,27 @@ func (c *msgCtx) cmdUpdate() {
 
 	pullOut, err := runCmd(root, "git", "pull", "--ff-only")
 	if err != nil {
-		c.reply("❌ Error al descargar la actualización:\n" + codeBlock(pullOut+"\n"+err.Error(), 900))
+		c.say("❌ Error al descargar la actualización:\n" + codeBlock(pullOut+"\n"+err.Error(), 900))
 		return
 	}
 
 	after, _ := runCmd(root, "git", "rev-parse", "HEAD")
 	if strings.TrimSpace(before) == strings.TrimSpace(after) {
-		c.reply(fmt.Sprintf("✅ Ya estás en la versión más reciente (v%s, %s).", botVersion, shortHash(after)))
+		c.say(fmt.Sprintf("✅ Ya estás en la versión más reciente (v%s, %s).", botVersion, shortHash(after)))
 		return
 	}
 
-	c.reply("📦 Código nuevo descargado. Compilando...")
+	c.say("📦 Código nuevo descargado. Compilando...")
 
 	if out, err := runCmd(root, goBin, "mod", "tidy"); err != nil {
-		c.reply("❌ Error al preparar dependencias:\n" + codeBlock(out+"\n"+err.Error(), 900))
+		c.say("❌ Error al preparar dependencias:\n" + codeBlock(out+"\n"+err.Error(), 900))
 		return
 	}
 
 	newBin := filepath.Join(root, exeName()+".new")
 	if out, err := runCmd(root, goBin, "build", "-trimpath", "-ldflags", "-s -w", "-o", newBin, "."); err != nil {
 		_ = os.Remove(newBin)
-		c.reply("❌ Error al compilar la nueva versión:\n" + codeBlock(out+"\n"+err.Error(), 900))
+		c.say("❌ Error al compilar la nueva versión:\n" + codeBlock(out+"\n"+err.Error(), 900))
 		return
 	}
 
@@ -1425,11 +1429,11 @@ func (c *msgCtx) cmdUpdate() {
 		restartPath = newBin
 	}
 
-	c.reply(fmt.Sprintf("✅ Actualizado al último commit (%s).\n\n♻️ Reiniciando el bot...", shortHash(after)))
+	c.say(fmt.Sprintf("✅ Actualizado al último commit (%s).\n\n♻️ Reiniciando el bot...", shortHash(after)))
 	time.Sleep(500 * time.Millisecond)
 
 	if err := restartSelf(restartPath); err != nil {
-		c.reply("⚠️ No pude reiniciar solo: " + err.Error() + "\nReinicia el bot a mano.")
+		c.say("⚠️ No pude reiniciar solo: " + err.Error() + "\nReinicia el bot a mano.")
 		return
 	}
 	os.Exit(0)
@@ -1478,40 +1482,40 @@ func releaseAssetName() string {
 func (c *msgCtx) updateFromRelease() {
 	exe, err := selfExecutable()
 	if err != nil {
-		c.reply("❌ " + err.Error())
+		c.say("❌ " + err.Error())
 		return
 	}
 
 	tag, assetName, assetURL, err := fetchLatestRelease(30 * time.Second)
 	if err != nil {
 		updStatus.set("", err)
-		c.reply("❌ " + err.Error())
+		c.say("❌ " + err.Error())
 		return
 	}
 	updStatus.set(tag, nil)
 	if !isNewerVersion(tag, botVersion) {
-		c.reply(fmt.Sprintf("✅ Ya estás en la versión más reciente (v%s).", botVersion))
+		c.say(fmt.Sprintf("✅ Ya estás en la versión más reciente (v%s).", botVersion))
 		return
 	}
 
-	c.reply("📥 Descargando " + tag + " (" + assetName + ")...")
+	c.say("📥 Descargando " + tag + " (" + assetName + ")...")
 
 	tmp := exe + ".new"
 	if err := downloadReleaseAsset(assetURL, tmp); err != nil {
-		c.reply("❌ " + err.Error())
+		c.say("❌ " + err.Error())
 		return
 	}
 	if err := os.Rename(tmp, exe); err != nil {
 		_ = os.Remove(tmp)
-		c.reply("❌ No pude reemplazar el ejecutable: " + err.Error())
+		c.say("❌ No pude reemplazar el ejecutable: " + err.Error())
 		return
 	}
 	updStatus.markApplied(tag)
 
-	c.reply(fmt.Sprintf("✅ Actualizado a %s.\n\n♻️ Reiniciando el bot...", tag))
+	c.say(fmt.Sprintf("✅ Actualizado a %s.\n\n♻️ Reiniciando el bot...", tag))
 	time.Sleep(500 * time.Millisecond)
 	if err := restartSelf(exe); err != nil {
-		c.reply("⚠️ No pude reiniciar solo: " + err.Error())
+		c.say("⚠️ No pude reiniciar solo: " + err.Error())
 		return
 	}
 	os.Exit(0)
@@ -2359,6 +2363,7 @@ func (c *msgCtx) cmdPlay()  { c.downloadMedia(false) }
 func (c *msgCtx) cmdVideo() { c.downloadMedia(true) }
 
 func (c *msgCtx) downloadMedia(video bool) {
+	var ytRes *ytResult
 	cmdName := "play"
 	if video {
 		cmdName = "video"
@@ -2413,6 +2418,18 @@ func (c *msgCtx) downloadMedia(video bool) {
 		return
 	}
 
+	// Si es una búsqueda de YouTube, resolvemos el primer resultado con el API
+	// rápido de Gura en vez de dejar que yt-dlp busque (más lento y menos
+	// estable). Si falla, se cae al comportamiento anterior (yt-dlp search).
+	if search && platform == "YouTube" {
+		if res, err := guraYTSearch(arg); err == nil && len(res) > 0 {
+			r := res[0]
+			target = r.link
+			search = false
+			ytRes = &r
+		}
+	}
+
 	select {
 	case downloadSem <- struct{}{}:
 		defer func() { <-downloadSem }()
@@ -2424,7 +2441,11 @@ func (c *msgCtx) downloadMedia(video bool) {
 	if search {
 		c.reply(fmt.Sprintf("🔎 Buscando en YouTube: *%s*", clampText(arg, 120)))
 	} else if platform == "YouTube" {
-		c.youtubeNotice(youtubeID(target), video, height, 0)
+		if ytRes != nil {
+			c.youtubeNotice(*ytRes, video, height)
+		} else {
+			c.youtubeNotice(ytResult{id: youtubeID(target)}, video, height)
+		}
 	} else {
 		c.reply(fmt.Sprintf("⬇️ Descargando de *%s*...", platform))
 	}
@@ -4735,6 +4756,16 @@ func qualityOf(item map[string]any) int {
 
 const ytCoverUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+// ytResult es un resultado de búsqueda de YouTube (del API de Gura o de oEmbed).
+type ytResult struct {
+	title    string
+	channel  string
+	duration string // "4:12", tal cual lo da la API
+	imageUrl string
+	link     string
+	id       string
+}
+
 // youtubeMeta saca el título y el canal del video con oEmbed, que no necesita
 // claves de API.
 func youtubeMeta(id string) (string, string) {
@@ -4759,11 +4790,69 @@ func youtubeMeta(id string) (string, string) {
 	return strings.TrimSpace(data.Title), strings.TrimSpace(data.AuthorName)
 }
 
+// guraYTSearch usa el API rápido de Gura para buscar en YouTube. Devuelve la
+// lista de resultados (hasta 20) o error si la API no responde.
+func guraYTSearch(q string) ([]ytResult, error) {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return nil, errors.New("búsqueda vacía")
+	}
+	u := "https://api-gura-test.onrender.com/search/youtube?q=" + url.QueryEscape(q)
+	status, body, _, err := doRequest(http.MethodGet, u, map[string]string{
+		"User-Agent": ytCoverUA,
+		"Accept":     "application/json",
+	}, nil, 45*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", status)
+	}
+	var data struct {
+		Status bool `json:"status"`
+		Result []struct {
+			Title    string `json:"title"`
+			Channel  string `json:"channel"`
+			Duration string `json:"duration"`
+			ImageUrl string `json:"imageUrl"`
+			Link     string `json:"link"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(body, &data) != nil {
+		return nil, errors.New("respuesta no válida")
+	}
+	if !data.Status {
+		return nil, errors.New("la búsqueda falló")
+	}
+	out := make([]ytResult, 0, len(data.Result))
+	for _, it := range data.Result {
+		out = append(out, ytResult{
+			title:    strings.TrimSpace(it.Title),
+			channel:  strings.TrimSpace(it.Channel),
+			duration: strings.TrimSpace(it.Duration),
+			imageUrl: strings.TrimSpace(it.ImageUrl),
+			link:     strings.TrimSpace(it.Link),
+			id:       youtubeID(it.Link),
+		})
+	}
+	return out, nil
+}
+
 // youtubeNotice manda la portada del video con la información de la canción en
 // el pie (título, canal, duración y formato) en vez del simple
 // "Descargando de YouTube...". Si la portada no se puede subir, manda el texto.
-func (c *msgCtx) youtubeNotice(id string, video bool, height int, duration float64) {
-	title, author := youtubeMeta(id)
+func (c *msgCtx) youtubeNotice(r ytResult, video bool, height int) {
+	// Si la búsqueda no dio título, lo sacamos con oEmbed.
+	if r.title == "" && r.id != "" {
+		if t, _ := youtubeMeta(r.id); t != "" {
+			r.title = t
+		}
+		if r.channel == "" {
+			if _, a := youtubeMeta(r.id); a != "" {
+				r.channel = a
+			}
+		}
+	}
 
 	kind := "🎵 *MP3*"
 	if video {
@@ -4774,22 +4863,26 @@ func (c *msgCtx) youtubeNotice(id string, video bool, height int, duration float
 	}
 
 	var sb strings.Builder
-	if title != "" {
-		fmt.Fprintf(&sb, "🎧 *%s*\n", clampText(title, 180))
+	if r.title != "" {
+		fmt.Fprintf(&sb, "🎧 *%s*\n", clampText(r.title, 180))
 	} else {
 		sb.WriteString("🎧 *YouTube*\n")
 	}
-	if author != "" {
-		fmt.Fprintf(&sb, "👤 %s\n", clampText(author, 90))
+	if r.channel != "" {
+		fmt.Fprintf(&sb, "👤 %s\n", clampText(r.channel, 90))
 	}
-	if duration > 0 {
-		fmt.Fprintf(&sb, "⏱️ %s\n", formatUptime(time.Duration(duration)*time.Second))
+	if r.duration != "" {
+		fmt.Fprintf(&sb, "⏱️ %s\n", r.duration)
 	}
 	fmt.Fprintf(&sb, "📥 Descargando %s...", kind)
 	caption := sb.String()
 
-	if id != "" {
-		if err := c.sendImageURL("https://i.ytimg.com/vi/"+id+"/hqdefault.jpg", caption); err == nil {
+	cover := r.imageUrl
+	if cover == "" && r.id != "" {
+		cover = "https://i.ytimg.com/vi/" + r.id + "/hqdefault.jpg"
+	}
+	if cover != "" {
+		if err := c.sendImageURL(cover, caption); err == nil {
 			return
 		}
 	}
@@ -4797,6 +4890,7 @@ func (c *msgCtx) youtubeNotice(id string, video bool, height int, duration float
 }
 
 func (c *msgCtx) youtubeAPI(video bool, height int, arg string) {
+	var ytRes *ytResult
 	link := ""
 	if m := ytLinkRe.FindString(arg); m != "" {
 		link = m
@@ -4804,26 +4898,14 @@ func (c *msgCtx) youtubeAPI(video bool, height int, arg string) {
 			link = "https://" + link
 		}
 	} else {
-		res, err := yosoJSON("/api/youtube", map[string]string{"q": arg}, 90*time.Second)
-		if err != nil {
-			c.reply("❌ Falta *yt-dlp* y la búsqueda por API falló: " + err.Error())
-			return
-		}
-		candidates := ja(res)
-		if len(candidates) == 0 {
-			candidates = []any{res}
-		}
-		for _, item := range candidates {
-			m := jm(item)
-			if u := firstText(jtext(m["videoUrl"]), jtext(m["url"])); u != "" {
-				link = u
-				break
-			}
-		}
-		if link == "" {
+		res, err := guraYTSearch(arg)
+		if err != nil || len(res) == 0 {
 			c.reply("🔍 No encontré ningún video para «" + clampText(arg, 80) + "».")
 			return
 		}
+		r := res[0]
+		link = r.link
+		ytRes = &r
 	}
 
 	id := youtubeID(link)
@@ -4838,7 +4920,11 @@ func (c *msgCtx) youtubeAPI(video bool, height int, arg string) {
 	if height == 0 {
 		height = 480
 	}
-	c.youtubeNotice(id, video, height, 0)
+	if ytRes != nil {
+		c.youtubeNotice(*ytRes, video, height)
+	} else {
+		c.youtubeNotice(ytResult{id: id}, video, height)
+	}
 
 	if res, err := yosoJSON("/api/youtube/v2", map[string]string{"url": link, "format": format}, 180*time.Second); err == nil {
 		if c.sendYosoMedia(res, video, height) {
@@ -7284,6 +7370,29 @@ func (c *msgCtx) editText(id types.MessageID, text string) {
 	}
 }
 
+// progress manda el primer mensaje de un comando largo y guarda su ID para irlo
+// editando después.
+func (c *msgCtx) progress(text string) types.MessageID {
+	if !repliableChat(c.chat) {
+		return ""
+	}
+	resp, err := sendText(c.client, c.chat, clampText(text, 6000))
+	if err != nil {
+		return ""
+	}
+	return resp.ID
+}
+
+// say responde normalmente, pero si el comando ya abrió un mensaje de progreso
+// (progressID), lo edita para no llenar el chat de mensajes sueltos.
+func (c *msgCtx) say(text string) {
+	if c.progressID != "" {
+		c.editText(c.progressID, text)
+		return
+	}
+	c.reply(text)
+}
+
 func presence(client *whatsmeow.Client, chat types.JID, state types.ChatPresence) {
 	if !client.IsConnected() {
 		return
@@ -7926,17 +8035,17 @@ func depsLog(format string, args ...any) {
 // cmdStop apaga el bot y, en Termux, cierra la app entera. La confirmación se
 // pide en la consola (y/n) y no por WhatsApp, para que no se apague por error.
 func (c *msgCtx) cmdStop() {
-	c.reply("🛑 Confirmación en la consola del bot: escribe [y] para apagar o [n] para cancelar.")
+	c.progressID = c.progress("🛑 Confirmación en la consola del bot: escribe [y] para apagar o [n] para cancelar.")
 	go c.confirmStop()
 }
 
 func (c *msgCtx) confirmStop() {
 	if !confirmConsole("🛑 ¿Apagar el bot y cerrar Termux? [y/N]: ", 60*time.Second) {
-		c.reply("✅ Cancelado. El bot sigue encendido.")
+		c.say("✅ Cancelado. El bot sigue encendido.")
 		return
 	}
 	fmt.Println("🛑 Apagando el bot...")
-	c.reply("👋 Apagando el bot y cerrando Termux...")
+	c.say("👋 Apagando el bot y cerrando Termux...")
 	time.Sleep(900 * time.Millisecond) // que el mensaje salga antes de cerrar
 	c.client.Disconnect()
 	closeTermux()
