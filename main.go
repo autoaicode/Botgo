@@ -83,7 +83,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.9.1"
+	botVersion = "1.9.2"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -232,9 +232,9 @@ func main() {
 	}
 	cleanOldDownloads()
 
-	if _, err := exec.LookPath(ytdlpPath); err != nil {
-		fmt.Println("⚠️  yt-dlp no encontrado: .play y .video avisarán que hay que instalarlo (ver README).")
-	}
+	// Herramientas del sistema (Termux): las que falten se instalan solas de
+	// fondo, sin avisar por consola ni por WhatsApp.
+	go ensureDeps()
 
 	db, err := sql.Open("sqlite", dsn(dbPath))
 	if err != nil {
@@ -2252,7 +2252,9 @@ func (c *msgCtx) cmdAudioSticker() {
 		return
 	}
 	if !hasFFmpeg() {
-		c.reply("❌ Falta *ffmpeg* para convertir el audio a opus (pkg install ffmpeg).")
+		// Se instala solo, de fondo: el comando funciona al reintentar.
+		ensureTool("ffmpeg")
+		c.reply("⏳ Preparando el conversor de audio, prueba otra vez en un minuto.")
 		return
 	}
 
@@ -2394,6 +2396,9 @@ func (c *msgCtx) downloadMedia(video bool) {
 
 	bin, err := exec.LookPath(ytdlpPath)
 	if err != nil {
+		// Se instala solo de fondo para la próxima; mientras tanto se usa el
+		// camino que no lo necesita.
+		ensureTool("yt-dlp")
 		// Sin yt-dlp se usan las APIs gratuitas (YOSOYYO y TubeAPI), que tampoco
 		// necesitan instalar nada: es lo que hace el bot de Python.
 		if platform == "YouTube" {
@@ -7530,6 +7535,8 @@ func restartSelf(bin string) error {
 func batteryLine() string {
 	bin, err := exec.LookPath("termux-battery-status")
 	if err != nil {
+		// Se instala solo de fondo (paquete termux-api); el ping sigue igual.
+		ensureTool("termux-battery-status")
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -7562,6 +7569,170 @@ func batteryLine() string {
 		carga = "descargando"
 	}
 	return fmt.Sprintf("• Batería: *%d%%* (%s)", st.Percentage, carga)
+}
+
+// ─────────── Dependencias del sistema (se instalan solas) ───────────
+
+const (
+	// Cada cuánto se reintenta instalar una herramienta que sigue faltando.
+	depsRetry = 6 * time.Hour
+	// Tope de tiempo por instalación (ffmpeg es grande en un teléfono).
+	depsMaxWait = 15 * time.Minute
+)
+
+var (
+	depsMu    sync.Mutex
+	depsTried = map[string]time.Time{}
+	depsOnce  sync.Once
+)
+
+// pkgBin devuelve el binario de paquetes de Termux si existe. Fuera de Termux
+// (PC, hosting) devuelve "" y el bot no intenta instalar nada.
+func pkgBin() string {
+	if bin, err := exec.LookPath("pkg"); err == nil {
+		return bin
+	}
+	prefix := os.Getenv("PREFIX")
+	if !strings.Contains(prefix, "com.termux") {
+		return ""
+	}
+	for _, name := range []string{"pkg", "apt"} {
+		bin := filepath.Join(prefix, "bin", name)
+		if _, err := os.Stat(bin); err == nil {
+			return bin
+		}
+	}
+	return ""
+}
+
+// toolPackage dice qué paquete de Termux instala cada herramienta externa.
+func toolPackage(tool string) string {
+	switch filepath.Base(tool) {
+	case "ffmpeg", "ffprobe":
+		return "ffmpeg"
+	case "termux-battery-status":
+		return "termux-api"
+	case "yt-dlp":
+		return "yt-dlp"
+	}
+	return ""
+}
+
+// ensureDeps se llama al arrancar y lanza de fondo la instalación de lo que
+// falte. `ffmpeg` y `yt-dlp` son descargas grandes, así que se instalan cuando
+// un comando los necesita por primera vez (ensureTool) y no al encender.
+func ensureDeps() {
+	if pkgBin() == "" {
+		return
+	}
+	ensureTool("termux-battery-status")
+}
+
+// ensureTool instala de fondo el paquete que da `tool`, sin bloquear ni avisar
+// al usuario. Solo actúa donde exista `pkg` (Termux), como mucho una vez cada
+// depsRetry horas por herramienta, y con AUTO_INSTALL=off no hace nada.
+func ensureTool(tool string) {
+	if updateOff(envOr("AUTO_INSTALL", "on")) {
+		return
+	}
+	if _, err := exec.LookPath(tool); err == nil {
+		return
+	}
+	pkg := toolPackage(tool)
+	if pkg == "" {
+		return
+	}
+	bin := pkgBin()
+	if bin == "" {
+		return
+	}
+
+	depsOnce.Do(loadDepsState)
+
+	depsMu.Lock()
+	if at, ok := depsTried[tool]; ok && time.Since(at) < depsRetry {
+		depsMu.Unlock()
+		return
+	}
+	depsTried[tool] = time.Now()
+	depsMu.Unlock()
+	markDepTried(tool)
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), depsMaxWait)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, "install", "-y", pkg)
+		cmd.Env = append(os.Environ(),
+			"DEBIAN_FRONTEND=noninteractive",
+			"DEBCONF_NONINTERACTIVE_SEEN=true",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			depsLog("no se pudo instalar %s (%s): %v · %s", pkg, tool, err, clampText(strings.TrimSpace(string(out)), 400))
+			return
+		}
+		if _, err := exec.LookPath(tool); err != nil {
+			depsLog("%s quedó instalado, pero %s sigue sin aparecer en PATH", pkg, tool)
+			return
+		}
+		depsLog("instalado %s (%s)", pkg, tool)
+	}()
+}
+
+func depsStatePath() string {
+	return filepath.Join(filepath.Dir(dbPath), "deps.state")
+}
+
+// loadDepsState recupera de disco cuándo se intentó cada instalación, para no
+// repetirla en cada reinicio del bot.
+func loadDepsState() {
+	b, err := os.ReadFile(depsStatePath())
+	if err != nil {
+		return
+	}
+	depsMu.Lock()
+	defer depsMu.Unlock()
+	for _, line := range strings.Split(string(b), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		if ts, err := strconv.ParseInt(fields[1], 10, 64); err == nil {
+			depsTried[fields[0]] = time.Unix(ts, 0)
+		}
+	}
+}
+
+func markDepTried(tool string) {
+	path := depsStatePath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "%s %d\n", tool, time.Now().Unix())
+}
+
+// depsLog guarda el resultado en sessions/deps.log; por consola solo aparece
+// con LOG_LEVEL=DEBUG, así la instalación no molesta a nadie.
+func depsLog(format string, args ...any) {
+	line := fmt.Sprintf(format, args...)
+	if strings.EqualFold(logLevel, "DEBUG") {
+		fmt.Println("📦 " + line)
+	}
+	path := filepath.Join(filepath.Dir(dbPath), "deps.log")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "%s %s\n", time.Now().Format("2006-01-02 15:04:05"), line)
 }
 
 func conexion(client *whatsmeow.Client) string {
