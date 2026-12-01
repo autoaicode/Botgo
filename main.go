@@ -83,7 +83,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.9.6"
+	botVersion = "1.9.7"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -2423,6 +2423,8 @@ func (c *msgCtx) downloadMedia(video bool) {
 
 	if search {
 		c.reply(fmt.Sprintf("🔎 Buscando en YouTube: *%s*", clampText(arg, 120)))
+	} else if platform == "YouTube" {
+		c.youtubeNotice(youtubeID(target), video, height, 0)
 	} else {
 		c.reply(fmt.Sprintf("⬇️ Descargando de *%s*...", platform))
 	}
@@ -4731,6 +4733,69 @@ func qualityOf(item map[string]any) int {
 	return n
 }
 
+const ytCoverUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+// youtubeMeta saca el título y el canal del video con oEmbed, que no necesita
+// claves de API.
+func youtubeMeta(id string) (string, string) {
+	if id == "" {
+		return "", ""
+	}
+	u := "https://www.youtube.com/oembed?format=json&url=" + url.QueryEscape("https://www.youtube.com/watch?v="+id)
+	status, body, _, err := doRequest(http.MethodGet, u, map[string]string{
+		"User-Agent": ytCoverUA,
+		"Accept":     "application/json",
+	}, nil, 10*time.Second)
+	if err != nil || status != http.StatusOK {
+		return "", ""
+	}
+	var data struct {
+		Title      string `json:"title"`
+		AuthorName string `json:"author_name"`
+	}
+	if json.Unmarshal(body, &data) != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(data.Title), strings.TrimSpace(data.AuthorName)
+}
+
+// youtubeNotice manda la portada del video con la información de la canción en
+// el pie (título, canal, duración y formato) en vez del simple
+// "Descargando de YouTube...". Si la portada no se puede subir, manda el texto.
+func (c *msgCtx) youtubeNotice(id string, video bool, height int, duration float64) {
+	title, author := youtubeMeta(id)
+
+	kind := "🎵 *MP3*"
+	if video {
+		if height <= 0 {
+			height = 480
+		}
+		kind = fmt.Sprintf("🎬 *MP4 %dp*", height)
+	}
+
+	var sb strings.Builder
+	if title != "" {
+		fmt.Fprintf(&sb, "🎧 *%s*\n", clampText(title, 180))
+	} else {
+		sb.WriteString("🎧 *YouTube*\n")
+	}
+	if author != "" {
+		fmt.Fprintf(&sb, "👤 %s\n", clampText(author, 90))
+	}
+	if duration > 0 {
+		fmt.Fprintf(&sb, "⏱️ %s\n", formatUptime(time.Duration(duration)*time.Second))
+	}
+	fmt.Fprintf(&sb, "📥 Descargando %s...", kind)
+	caption := sb.String()
+
+	if id != "" {
+		if err := c.sendImageURL("https://i.ytimg.com/vi/"+id+"/hqdefault.jpg", caption); err == nil {
+			return
+		}
+	}
+	c.reply(caption)
+}
+
 func (c *msgCtx) youtubeAPI(video bool, height int, arg string) {
 	link := ""
 	if m := ytLinkRe.FindString(arg); m != "" {
@@ -4773,7 +4838,7 @@ func (c *msgCtx) youtubeAPI(video bool, height int, arg string) {
 	if height == 0 {
 		height = 480
 	}
-	c.reply("⬇️ Descargando de *YouTube* (" + strings.ToUpper(format) + ") sin yt-dlp...")
+	c.youtubeNotice(id, video, height, 0)
 
 	if res, err := yosoJSON("/api/youtube/v2", map[string]string{"url": link, "format": format}, 180*time.Second); err == nil {
 		if c.sendYosoMedia(res, video, height) {
