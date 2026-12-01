@@ -83,7 +83,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.9.0"
+	botVersion = "1.9.1"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -215,6 +215,10 @@ func main() {
 
 	if runtime.GOOS == "android" {
 		fmt.Println("📱 Termux detectado. Para dejarlo encendido: `termux-wake-lock` (y desactiva la optimización de batería para Termux).")
+	}
+	fmt.Printf("⌨️  Prefijos de comandos: %s · ejemplo: %smenu\n", string(prefixes), string(prefixes[0]))
+	if raw := strings.TrimSpace(os.Getenv("PREFIX")); raw != "" && strings.Trim(raw, defaultPrefixes) != "" {
+		fmt.Printf("⚠️  PREFIX=%q: solo se aceptan los caracteres %s; el resto se ignora.\n", raw, defaultPrefixes)
 	}
 
 	ctx := context.Background()
@@ -799,7 +803,7 @@ func (app *App) handleMessage(evt *events.Message) {
 	// Solo son comandos los mensajes que empiezan con un prefijo válido
 	// (#, / o !). Cualquier otro texto se trata como conversación.
 	runes := []rune(strings.TrimLeft(text, trimSpaceChars))
-	if len(runes) == 0 || !isPrefix(runes[0]) {
+	if len(runes) == 0 || (!isPrefix(runes[0]) && !app.legacyDot(runes)) {
 		if r, ok := app.autoReplyFind(chat, text); ok && strings.TrimSpace(text) != "" {
 			c.reply(r)
 		}
@@ -820,9 +824,15 @@ func (app *App) handleMessage(evt *events.Message) {
 
 	if isGroup {
 		if !c.state.activo && c.cmd != "on" && c.cmd != "off" {
+			if strings.EqualFold(logLevel, "DEBUG") {
+				fmt.Printf("🔕 %s: grupo desactivado, se ignoró \"%s\"\n", chat, c.cmd)
+			}
 			return
 		}
 		if c.state.silenced[c.userKey] && c.cmd != "unmute" {
+			if strings.EqualFold(logLevel, "DEBUG") {
+				fmt.Printf("🔇 %s: %s está silenciado, se ignoró \"%s\"\n", chat, c.userKey, c.cmd)
+			}
 			return
 		}
 	}
@@ -7589,6 +7599,25 @@ func parsePrefixes(raw string) []rune {
 		return []rune(defaultPrefixes)
 	}
 	return out
+}
+
+// legacyDot acepta ".comando" (como en la documentación antigua del bot)
+// cuando lo que sigue es un comando real. Así los mensajes que la gente ya
+// escribe no se quedan sin respuesta tras restringir los prefijos, pero un
+// texto cualquiera que empiece por punto no se interpreta como comando.
+func (app *App) legacyDot(runes []rune) bool {
+	if len(runes) < 2 || runes[0] != '.' {
+		return false
+	}
+	rest := strings.TrimLeft(string(runes[1:]), trimSpaceChars)
+	if rest == "" {
+		return false
+	}
+	name := rest
+	if i := strings.IndexAny(rest, trimSpaceChars); i >= 0 {
+		name = rest[:i]
+	}
+	return app.byName[strings.ToLower(name)] != nil
 }
 
 // repliableChat indica si en el chat se puede responder: privados (incluidos
