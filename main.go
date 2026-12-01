@@ -83,7 +83,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.9.2"
+	botVersion = "1.9.3"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -945,6 +945,8 @@ func (app *App) initCommands() {
 		desc: "Actualiza el bot a la última versión", cat: "General", ownerOnly: true, run: (*msgCtx).cmdUpdate})
 	add(&command{name: "version", aliases: []string{"ver", "acerca", "about"}, usage: ".version",
 		desc: "Versión del bot y estado de las actualizaciones", cat: "General", run: (*msgCtx).cmdVersion})
+	add(&command{name: "stop", aliases: []string{"apagar", "detener", "salir"}, usage: ".stop",
+		desc: "Apaga el bot y cierra Termux (pide confirmación y/n en la consola)", cat: "General", ownerOnly: true, run: (*msgCtx).cmdStop})
 
 	// Stickers y utilidades
 	add(&command{name: "sticker", aliases: []string{"s", "stiker"}, usage: ".sticker (responde a una imagen o video)",
@@ -7733,6 +7735,131 @@ func depsLog(format string, args ...any) {
 	}
 	defer f.Close()
 	fmt.Fprintf(f, "%s %s\n", time.Now().Format("2006-01-02 15:04:05"), line)
+}
+
+// ───────────────────── Apagar el bot y Termux ─────────────────────
+
+// cmdStop apaga el bot y, en Termux, cierra la app entera. La confirmación se
+// pide en la consola (y/n) y no por WhatsApp, para que no se apague por error.
+func (c *msgCtx) cmdStop() {
+	c.reply("🛑 Confirmación en la consola del bot: escribe [y] para apagar o [n] para cancelar.")
+	go c.confirmStop()
+}
+
+func (c *msgCtx) confirmStop() {
+	if !confirmConsole("🛑 ¿Apagar el bot y cerrar Termux? [y/N]: ", 60*time.Second) {
+		c.reply("✅ Cancelado. El bot sigue encendido.")
+		return
+	}
+	fmt.Println("🛑 Apagando el bot...")
+	c.reply("👋 Apagando el bot y cerrando Termux...")
+	time.Sleep(900 * time.Millisecond) // que el mensaje salga antes de cerrar
+	c.client.Disconnect()
+	closeTermux()
+	os.Exit(0)
+}
+
+// confirmConsole pregunta en la consola y espera y/n. Devuelve false si no hay
+// consola interactiva (nohup, servicio), si vence el tiempo o si la respuesta
+// no es afirmativa: ante la duda, no se apaga nada.
+func confirmConsole(prompt string, timeout time.Duration) bool {
+	st, err := os.Stdin.Stat()
+	if err != nil || st.Mode()&os.ModeCharDevice == 0 {
+		fmt.Println("⌨️  Sin consola interactiva: no se puede confirmar, apagado cancelado.")
+		return false
+	}
+
+	fmt.Print(prompt)
+	defer fmt.Println()
+
+	answers := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		answers <- line
+	}()
+
+	select {
+	case ans := <-answers:
+		return confirmsYes(ans)
+	case <-time.After(timeout):
+		fmt.Println("⏳ Se acabó el tiempo: apagado cancelado.")
+		return false
+	}
+}
+
+func confirmsYes(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "y", "yes", "s", "si", "sí", "dale", "ok":
+		return true
+	}
+	return false
+}
+
+// closeTermux cierra la app Termux (y con ella la sesión del bot). Fuera de
+// Termux no hace nada: el bot ya terminó con os.Exit.
+func closeTermux() {
+	pid := termuxAppPID()
+	if pid > 1 {
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+		time.Sleep(500 * time.Millisecond)
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		return
+	}
+	if _, err := exec.LookPath("am"); err == nil && strings.Contains(os.Getenv("PREFIX"), "com.termux") {
+		if out, err := exec.Command("am", "force-stop", "com.termux").CombinedOutput(); err != nil {
+			depsLog("no se pudo cerrar Termux con am (%v): %s", err, clampText(strings.TrimSpace(string(out)), 200))
+		}
+	}
+}
+
+// termuxAppPID busca el proceso de la app Termux: primero entre los ancestros
+// del bot y, si no aparece (tmux desacoplado), recorriendo /proc.
+func termuxAppPID() int {
+	for pid := os.Getppid(); pid > 1; pid = procParent(pid) {
+		if procName(pid) == "com.termux" {
+			return pid
+		}
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == os.Getpid() {
+			continue
+		}
+		if procName(pid) == "com.termux" {
+			return pid
+		}
+	}
+	return 0
+}
+
+func procName(pid int) string {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func procParent(pid int) int {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0
+	}
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 || i+2 >= len(s) {
+		return 0
+	}
+	fields := strings.Fields(s[i+2:])
+	if len(fields) < 2 {
+		return 0
+	}
+	ppid, _ := strconv.Atoi(fields[1])
+	return ppid
 }
 
 func conexion(client *whatsmeow.Client) string {
