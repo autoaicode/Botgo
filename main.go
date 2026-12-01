@@ -83,7 +83,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.9.4"
+	botVersion = "1.9.5"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -7531,36 +7531,126 @@ func restartSelf(bin string) error {
 	return cmd.Start()
 }
 
-// batteryLine lee el estado de la batería con la API de Termux
-// (paquete termux-api). Devuelve "" si no está disponible, así el comando
-// funciona igual fuera de Termux.
+// Último dato bueno de la batería, para no dejar el ping sin línea cuando una
+// lectura falla a medias.
+var (
+	batMu   sync.Mutex
+	batLast string
+	batWhen time.Time
+)
+
+// batteryLine lee el estado de la batería. Dentro de Termux devuelve siempre una
+// línea: prueba la API de Termux (dos veces, por si la app Termux:API tarda en
+// arrancar), después el sysfs de Android y, como último recurso, el último dato
+// conocido. Fuera de Termux puede devolver "" y el ping sigue igual.
 func batteryLine() string {
+	if pct, carga, ok := batteryReading(); ok {
+		line := fmt.Sprintf("• Batería: *%d%%* (%s)", pct, carga)
+		batMu.Lock()
+		batLast, batWhen = line, time.Now()
+		batMu.Unlock()
+		return line
+	}
+
+	batMu.Lock()
+	last, when := batLast, batWhen
+	batMu.Unlock()
+	if last != "" {
+		return fmt.Sprintf("%s · último dato, hace %s", last, formatUptime(time.Since(when)))
+	}
+	if inTermux() {
+		return "• Batería: *sin dato* (revisa la app Termux:API)"
+	}
+	return ""
+}
+
+func batteryReading() (int, string, bool) {
+	if pct, carga, ok := batteryFromTermuxAPI(); ok {
+		return pct, carga, ok
+	}
+	return batteryFromSysfs()
+}
+
+// batteryFromTermuxAPI pregunta por la API de Termux (paquete termux-api).
+func batteryFromTermuxAPI() (int, string, bool) {
 	bin, err := exec.LookPath("termux-battery-status")
 	if err != nil {
 		// Se instala solo de fondo (paquete termux-api); el ping sigue igual.
 		ensureTool("termux-battery-status")
-		return ""
+		return 0, "", false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, bin).Output()
+	for _, wait := range []time.Duration{4 * time.Second, 5 * time.Second} {
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		out, err := exec.CommandContext(ctx, bin).Output()
+		cancel()
+		if err != nil {
+			continue
+		}
+		var st struct {
+			Percentage int    `json:"percentage"`
+			Plugged    string `json:"plugged"`
+			Status     string `json:"status"`
+		}
+		if json.Unmarshal(out, &st) != nil {
+			continue
+		}
+		return st.Percentage, chargeState(st.Plugged, st.Status), true
+	}
+	return 0, "", false
+}
+
+// batteryFromSysfs lee la batería directamente de Android: funciona aunque la
+// app Termux:API no esté instalada.
+func batteryFromSysfs() (int, string, bool) {
+	dirs, err := filepath.Glob("/sys/class/power_supply/*")
+	if err != nil {
+		return 0, "", false
+	}
+	for _, dir := range dirs {
+		if !strings.EqualFold(strings.TrimSpace(readSysFile(filepath.Join(dir, "type"))), "battery") {
+			continue
+		}
+		pct, err := strconv.Atoi(strings.TrimSpace(readSysFile(filepath.Join(dir, "capacity"))))
+		if err != nil || pct < 0 || pct > 100 {
+			continue
+		}
+		carga := chargeState("", readSysFile(filepath.Join(dir, "status")))
+		if carga == "descargando" && usbPowered(dirs) {
+			carga = "conectada, sin cargar"
+		}
+		return pct, carga, true
+	}
+	return 0, "", false
+}
+
+// usbPowered dice si hay algún cargador conectado (online=1 en power_supply).
+func usbPowered(dirs []string) bool {
+	for _, dir := range dirs {
+		if strings.EqualFold(strings.TrimSpace(readSysFile(filepath.Join(dir, "type"))), "battery") {
+			continue
+		}
+		if strings.TrimSpace(readSysFile(filepath.Join(dir, "online"))) == "1" {
+			return true
+		}
+	}
+	return false
+}
+
+func readSysFile(path string) string {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return ""
 	}
-	var st struct {
-		Percentage int    `json:"percentage"`
-		Plugged    string `json:"plugged"`
-		Status     string `json:"status"`
-	}
-	if err := json.Unmarshal(out, &st); err != nil {
-		return ""
-	}
+	return string(data)
+}
 
+// chargeState traduce al español cómo está la batería.
+func chargeState(plugged, status string) string {
 	carga := "descargando"
-	if p := strings.ToUpper(st.Plugged); p != "" && p != "UNPLUGGED" {
+	if p := strings.ToUpper(strings.TrimSpace(plugged)); p != "" && p != "UNPLUGGED" {
 		carga = "cargando"
 	}
-	switch strings.ToUpper(st.Status) {
+	switch strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(status)), " ", "_") {
 	case "CHARGING":
 		carga = "cargando"
 	case "FULL":
@@ -7570,7 +7660,16 @@ func batteryLine() string {
 	case "DISCHARGING":
 		carga = "descargando"
 	}
-	return fmt.Sprintf("• Batería: *%d%%* (%s)", st.Percentage, carga)
+	return carga
+}
+
+// inTermux dice si el bot corre dentro de Termux.
+func inTermux() bool {
+	if strings.Contains(os.Getenv("PREFIX"), "com.termux") {
+		return true
+	}
+	_, err := os.Stat("/data/data/com.termux/files/usr/bin")
+	return err == nil
 }
 
 // ─────────── Dependencias del sistema (se instalan solas) ───────────
