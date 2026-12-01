@@ -83,7 +83,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.9.5"
+	botVersion = "1.9.6"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -1300,7 +1300,8 @@ func (c *msgCtx) cmdHelp() {
 
 func (c *msgCtx) cmdPing() {
 	start := time.Now()
-	if _, err := sendText(c.client, c.chat, "🏓 Midiendo latencia..."); err != nil {
+	resp, err := sendText(c.client, c.chat, "🏓 Midiendo latencia...")
+	if err != nil {
 		return
 	}
 	latency := time.Since(start)
@@ -1315,7 +1316,8 @@ func (c *msgCtx) cmdPing() {
 	if bat := batteryLine(); bat != "" {
 		sb += "\n" + bat
 	}
-	c.reply(sb)
+	// Un solo mensaje: se edita el "Midiendo latencia..." en vez de mandar otro.
+	c.editText(resp.ID, sb)
 }
 
 func (c *msgCtx) cmdVersion() {
@@ -7197,6 +7199,24 @@ func sendText(client *whatsmeow.Client, to types.JID, text string) (whatsmeow.Se
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return client.SendMessage(ctx, to, &waE2E.Message{Conversation: proto.String(text)})
+}
+
+// editText cambia el texto de un mensaje ya enviado (WhatsApp lo marca como
+// editado) en lugar de mandar un segundo mensaje. Si la edición falla, manda el
+// texto nuevo normal para no quedarse en "Midiendo latencia...".
+func (c *msgCtx) editText(id types.MessageID, text string) {
+	if !repliableChat(c.chat) || id == "" {
+		c.reply(text)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	msg := c.client.BuildEdit(c.chat, id, &waE2E.Message{
+		Conversation: proto.String(clampText(text, 6000)),
+	})
+	if _, err := c.client.SendMessage(ctx, c.chat, msg); err != nil && c.client.IsConnected() {
+		c.reply(text)
+	}
 }
 
 func presence(client *whatsmeow.Client, chat types.JID, state types.ChatPresence) {
