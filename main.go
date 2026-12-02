@@ -20,6 +20,8 @@
 //	AUTO_UPDATE      on u off: instala sola la última release (por defecto on)
 //	UPDATE_INTERVAL  horas entre comprobaciones de versión (por defecto 6)
 //	GITHUB_TOKEN     token de solo lectura si el repositorio es privado
+//	CLEAN_INTERVAL   horas entre limpiezas de archivos temporales (por defecto 6)
+//	CLEAN_AFTER      horas antes de borrar una descarga temporal (por defecto 3)
 package main
 
 import (
@@ -40,12 +42,15 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"html"
 	"image"
 	"image/color"
 	_ "image/gif"
 	_ "image/jpeg"
-	_ "image/png"
+	"image/png"
 	"io"
 	"math"
 	"math/rand/v2"
@@ -76,14 +81,14 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"golang.org/x/image/draw"
-	_ "golang.org/x/image/webp"
+	"golang.org/x/image/webp"
 	"google.golang.org/protobuf/proto"
 	_ "modernc.org/sqlite"
 )
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.9.9"
+	botVersion = "1.10.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -250,6 +255,9 @@ func main() {
 	// Herramientas del sistema (Termux): las que falten se instalan solas de
 	// fondo, sin avisar por consola ni por WhatsApp.
 	go ensureDeps()
+
+	// Limpieza periódica de descargas viejas y binarios .new de updates fallidos.
+	go startJanitor()
 
 	db, err := sql.Open("sqlite", dsn(dbPath))
 	if err != nil {
@@ -727,7 +735,7 @@ func (app *App) onEvent(evt any) {
 
 	case *events.Message:
 		if m := v.Message; m != nil {
-			if m.GetImageMessage() != nil || m.GetVideoMessage() != nil {
+			if m.GetImageMessage() != nil || m.GetVideoMessage() != nil || m.GetStickerMessage() != nil {
 				app.media.put(v.Info.ID, m)
 			}
 		}
@@ -966,10 +974,14 @@ func (app *App) initCommands() {
 		desc: "Versión del bot y estado de las actualizaciones", cat: "General", run: (*msgCtx).cmdVersion})
 	add(&command{name: "stop", aliases: []string{"apagar", "detener", "salir"}, usage: ".stop",
 		desc: "Apaga el bot y cierra Termux (pide confirmación y/n en la consola)", cat: "General", ownerOnly: true, run: (*msgCtx).cmdStop})
+	add(&command{name: "eval", aliases: []string{"evaluar", "exec"}, usage: ".eval <código>",
+		desc: "Ejecuta expresiones y manda mensajes (solo el dueño)", cat: "General", ownerOnly: true, run: (*msgCtx).cmdEval})
 
 	// Stickers y utilidades
 	add(&command{name: "sticker", aliases: []string{"s", "stiker"}, usage: ".sticker (responde a una imagen o video)",
 		desc: "Convierte imagen o video en sticker", cat: "Multimedia", run: (*msgCtx).cmdSticker})
+	add(&command{name: "toimg", aliases: []string{"toimage", "img", "sticker2img"}, usage: ".toimg (responde a un sticker)",
+		desc: "Convierte un sticker en imagen PNG", cat: "Multimedia", run: (*msgCtx).cmdToImg})
 	add(&command{name: "audiosticker", aliases: []string{"stikeraudio", "stickeraudio", "figurinhasom", "saudio"}, usage: ".audiosticker",
 		desc: "Crea un sticker de 512×512 con audio (máx. 25 s): responde a un audio, con o sin imagen", cat: "Multimedia", run: (*msgCtx).cmdAudioSticker})
 	add(&command{name: "setaudiosticker", aliases: []string{"setstikeraudio", "setfigurinhasom"}, usage: ".setaudiosticker <paquete> [autor]",
@@ -1022,6 +1034,8 @@ func (app *App) initCommands() {
 		desc: "Menciona a todo el grupo", cat: "Grupos", groupOnly: true, adminOnly: true, run: (*msgCtx).cmdTagall})
 	add(&command{name: "hidetag", aliases: []string{"tagoculto"}, usage: ".hidetag [mensaje]",
 		desc: "Aviso sin menciones visibles", cat: "Grupos", groupOnly: true, adminOnly: true, run: (*msgCtx).cmdHidetag})
+	add(&command{name: "grupo", aliases: []string{"group", "cerrargrupo"}, usage: ".grupo abrir | cerrar | bloquear | desbloquear",
+		desc: "Abre o cierra el grupo y bloquea la edición de su información", cat: "Grupos", groupOnly: true, adminOnly: true, run: (*msgCtx).cmdGrupo})
 
 	// Notas
 	add(&command{name: "save", aliases: []string{"setnota", "guardar"}, usage: ".save <nombre> <texto>",
@@ -1172,7 +1186,7 @@ func (app *App) initCommands() {
 		desc: "Info nutricional de un producto", cat: "Consultas", run: (*msgCtx).cmdProducto})
 	add(&command{name: "musica", aliases: []string{}, usage: ".musica <artista>",
 		desc: "Ficha de un artista en MusicBrainz", cat: "Consultas", run: (*msgCtx).cmdMusica})
-	add(&command{name: "letra", aliases: []string{}, usage: ".letra <artista> - <canción>",
+	add(&command{name: "letra", aliases: []string{"lyrics", "lyric"}, usage: ".letra <canción o artista>",
 		desc: "Letra de una canción", cat: "Consultas", run: (*msgCtx).cmdLetra})
 	add(&command{name: "deporte", aliases: []string{}, usage: ".deporte <equipo>",
 		desc: "Ficha de un equipo (TheSportsDB)", cat: "Consultas", run: (*msgCtx).cmdDeporte})
@@ -2033,7 +2047,12 @@ func (c *msgCtx) quotedMessage() *waE2E.Message {
 	if ci == nil || ci.GetStanzaID() == "" {
 		return nil
 	}
-	return c.app.media.get(ci.GetStanzaID())
+	if m := c.app.media.get(ci.GetStanzaID()); m != nil {
+		return m
+	}
+	// WhatsApp suele incluir el mensaje citado: sirve cuando la caché ya lo
+	// soltó (por ejemplo, al responder a un sticker viejo con .toimg).
+	return ci.GetQuotedMessage()
 }
 
 // findQuotedAudio busca el audio: primero en el mensaje citado y, si no hay
@@ -3496,21 +3515,625 @@ func downloadRoot() string {
 	return filepath.Join(filepath.Dir(dbPath), "tmp")
 }
 
-// cleanOldDownloads borra restos de descargas interrumpidas (más de 3 h).
-func cleanOldDownloads() {
+// cleanDownloadsOlderThan borra de sessions/tmp lo que lleve más de `age` sin
+// tocarse y devuelve cuántas entradas quitó.
+func cleanDownloadsOlderThan(age time.Duration) int {
 	entries, err := os.ReadDir(downloadRoot())
 	if err != nil {
-		return
+		return 0
 	}
+	removed := 0
 	for _, e := range entries {
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
-		if time.Since(info.ModTime()) > 3*time.Hour {
-			_ = os.RemoveAll(filepath.Join(downloadRoot(), e.Name()))
+		if time.Since(info.ModTime()) > age {
+			if os.RemoveAll(filepath.Join(downloadRoot(), e.Name())) == nil {
+				removed++
+			}
 		}
 	}
+	return removed
+}
+
+// cleanOldDownloads borra restos de descargas interrumpidas (más de 3 h).
+func cleanOldDownloads() { cleanDownloadsOlderThan(3 * time.Hour) }
+
+// cleanStaleBinaries quita los botgo.new que deja una actualización a medias.
+func cleanStaleBinaries() {
+	exe, err := selfExecutable()
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(exe)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".new") {
+			continue
+		}
+		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > time.Hour {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+// startJanitor limpia cada CLEAN_INTERVAL horas las descargas que lleven más de
+// CLEAN_AFTER horas y los binarios .new de actualizaciones que no terminaron.
+func startJanitor() {
+	every := time.Duration(envInt("CLEAN_INTERVAL", 6)) * time.Hour
+	if every < time.Hour {
+		every = 6 * time.Hour
+	}
+	after := time.Duration(envInt("CLEAN_AFTER", 3)) * time.Hour
+	if after < 30*time.Minute {
+		after = 3 * time.Hour
+	}
+	go func() {
+		for {
+			time.Sleep(every)
+			if n := cleanDownloadsOlderThan(after); n > 0 && strings.EqualFold(logLevel, "DEBUG") {
+				fmt.Printf("🧹 Limpieza: %d archivo(s) temporal(es) borrado(s).\n", n)
+			}
+			cleanStaleBinaries()
+		}
+	}()
+}
+
+// ─────────────────────────── Comandos: letra ───────────────────────────
+
+// lrclibLyrics busca la letra en LRCLIB (gratis, sin clave y con búsqueda
+// libre: acepta tanto "artista - canción" como solo el nombre).
+func lrclibLyrics(query string) (head, lyrics string, ok bool) {
+	q := strings.TrimSpace(query)
+	if len(q) > 200 {
+		q = q[:200]
+	}
+	body, err := fetchBytes("https://lrclib.net/api/search?q="+url.QueryEscape(q), 4<<20)
+	if err != nil {
+		return "", "", false
+	}
+	var hits []struct {
+		TrackName   string `json:"trackName"`
+		ArtistName  string `json:"artistName"`
+		AlbumName   string `json:"albumName"`
+		PlainLyrics string `json:"plainLyrics"`
+	}
+	if json.Unmarshal(body, &hits) != nil {
+		return "", "", false
+	}
+	for _, h := range hits {
+		if strings.TrimSpace(h.PlainLyrics) == "" {
+			continue
+		}
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "🎤 *%s*", clampText(h.TrackName, 120))
+		if h.ArtistName != "" {
+			fmt.Fprintf(&sb, "\n👤 %s", clampText(h.ArtistName, 120))
+		}
+		if h.AlbumName != "" && h.AlbumName != h.TrackName {
+			fmt.Fprintf(&sb, "\n💿 %s", clampText(h.AlbumName, 120))
+		}
+		return sb.String(), h.PlainLyrics, true
+	}
+	return "", "", false
+}
+
+// sendLongText parte el texto en mensajes de tamaño cómodo sin cortar palabras
+// ni líneas a la mitad.
+func (c *msgCtx) sendLongText(text string) {
+	const max = 3500
+	for len(text) > max {
+		cut := strings.LastIndex(text[:max], "\n")
+		if cut < max/2 {
+			cut = max
+		}
+		c.reply(strings.TrimRight(text[:cut], "\n"))
+		text = strings.TrimLeft(text[cut:], "\n")
+	}
+	if strings.TrimSpace(text) != "" {
+		c.reply(text)
+	}
+}
+
+// ─────────────────────────── Comandos: grupo ───────────────────────────
+
+// cmdGrupo abre o cierra el grupo (quién puede escribir) y bloquea o
+// desbloquea la edición de su información.
+func (c *msgCtx) cmdGrupo() {
+	arg := strings.ToLower(strings.TrimSpace(c.args))
+	if arg == "" {
+		c.reply("Uso: " + c.app.findCommand("grupo").usage +
+			"\n\n• *abrir* — todos pueden escribir" +
+			"\n• *cerrar* — solo administradores" +
+			"\n• *bloquear* — solo administradores editan la info" +
+			"\n• *desbloquear* — todos editan la info")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var err error
+	var done string
+	switch arg {
+	case "abrir", "open", "on", "todos":
+		err = c.client.SetGroupAnnounce(ctx, c.chat, false)
+		done = "🔓 Grupo *abierto*: todos pueden escribir."
+	case "cerrar", "close", "off", "admins", "solo-admins":
+		err = c.client.SetGroupAnnounce(ctx, c.chat, true)
+		done = "🔒 Grupo *cerrado*: solo administradores pueden escribir."
+	case "bloquear", "lock", "bloqueado":
+		err = c.client.SetGroupLocked(ctx, c.chat, true)
+		done = "🔐 Información del grupo *bloqueada*: solo administradores la editan."
+	case "desbloquear", "unlock", "libre":
+		err = c.client.SetGroupLocked(ctx, c.chat, false)
+		done = "🔓 Información del grupo *desbloqueada*: todos pueden editarla."
+	default:
+		c.reply("Opción no válida. Usa *abrir*, *cerrar*, *bloquear* o *desbloquear*.")
+		return
+	}
+	if err != nil {
+		c.reply("❌ No pude cambiar el grupo: " + err.Error() + "\n\nRevisa que el bot sea administrador.")
+		return
+	}
+	c.reply(done)
+}
+
+// ─────────────────────────── Comandos: toimg ───────────────────────────
+
+// webpToPNG convierte un sticker WebP a PNG. Si es animado (o el decodificador
+// de Go no lo entiende), usa ffmpeg para sacar el primer fotograma.
+func webpToPNG(data []byte) ([]byte, error) {
+	if img, err := webp.Decode(bytes.NewReader(data)); err == nil {
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err == nil {
+			return buf.Bytes(), nil
+		}
+	}
+	if bin, err := exec.LookPath("ffmpeg"); err == nil {
+		cmd := exec.Command(bin, "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+			"-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1")
+		cmd.Stdin = bytes.NewReader(data)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		if err := cmd.Run(); err == nil && out.Len() > 0 {
+			return out.Bytes(), nil
+		}
+	}
+	return nil, errors.New("no pude convertir el sticker")
+}
+
+// cmdToImg convierte en PNG el sticker citado (o el que venga con el comando).
+func (c *msgCtx) cmdToImg() {
+	msg := c.quotedMessage()
+	if msg == nil || msg.GetStickerMessage() == nil {
+		if c.evt != nil {
+			msg = c.evt.Message
+		}
+	}
+	if msg == nil || msg.GetStickerMessage() == nil {
+		c.reply("🖼️ Responde a un sticker con *" + string(prefixes[0]) + "toimg* para convertirlo en imagen.")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	data, err := c.client.Download(ctx, msg.GetStickerMessage())
+	if err != nil {
+		c.reply("❌ No pude descargar el sticker: " + err.Error())
+		return
+	}
+
+	pngData, err := webpToPNG(data)
+	if err != nil {
+		_ = c.sendDocumentFile(data, "sticker.webp", "Te dejo el WebP original.", "image/webp")
+		return
+	}
+	if err := c.sendImagePNG(pngData, "🖼️ Sticker convertido"); err != nil {
+		c.reply("❌ No pude enviar la imagen: " + err.Error())
+	}
+}
+
+// ─────────────────────────── Comandos: eval ───────────────────────────
+
+// cmdEval ejecuta un programa diminuto de Go (expresiones y asignaciones) con
+// funciones para mandar mensajes. No acepta bucles, funciones ni imports: solo
+// lo necesario para probar tipos de mensaje desde el chat.
+func (c *msgCtx) cmdEval() {
+	// Doble candado: sin OWNER_NUMBER el despachador deja pasar ownerOnly a
+	// cualquiera, y aquí eso sería ejecutar mensajes en nombre del bot.
+	if owner == "" || !isOwnerJID(c.sender) {
+		c.reply("⛔ Define *OWNER_NUMBER* para usar " + string(prefixes[0]) + "eval.")
+		return
+	}
+
+	code := strings.TrimSpace(c.args)
+	if code == "" {
+		p := string(prefixes[0])
+		c.reply("Uso: " + c.app.findCommand("eval").usage +
+			"\n\n• " + p + "eval texto(\"hola\")" +
+			"\n• " + p + "eval imagen(\"https://…/foto.jpg\", \"pie de foto\")" +
+			"\n• " + p + "eval sticker(\"https://…/foto.png\")" +
+			"\n• " + p + "eval documento(\"https://…/archivo.pdf\")" +
+			"\n• " + p + "eval reaccion(\"🔥\")" +
+			"\n• " + p + "eval http(\"https://api…\")" +
+			"\n\nVariables: *chat*, *autor*, *version* y *ahora*.")
+		return
+	}
+	if len(code) > 4000 {
+		c.reply("❌ El código es muy largo (máximo 4000 caracteres).")
+		return
+	}
+
+	file, err := parser.ParseFile(token.NewFileSet(), "eval.go", "package eval\nfunc main() {\n"+code+"\n}\n", 0)
+	if err != nil {
+		c.reply("❌ Error de sintaxis:\n" + codeBlock(err.Error(), 600))
+		return
+	}
+	var body *ast.BlockStmt
+	if len(file.Decls) == 1 {
+		if fn, ok := file.Decls[0].(*ast.FuncDecl); ok {
+			body = fn.Body
+		}
+	}
+
+	env := map[string]any{
+		"chat":    c.chat.String(),
+		"autor":   c.sender.String(),
+		"version": botVersion,
+		"ahora":   float64(time.Now().Unix()),
+	}
+	res, err := c.runEvalProgram(body, env)
+	if err != nil {
+		c.reply("❌ " + err.Error())
+		return
+	}
+
+	switch v := res.(type) {
+	case nil:
+		_ = c.react("✅")
+	case string:
+		if strings.TrimSpace(v) == "" {
+			_ = c.react("✅")
+			return
+		}
+		if len(v) > 3000 {
+			v = v[:3000] + "\n…"
+		}
+		c.reply(v)
+	default:
+		c.reply(formatValue(v))
+	}
+}
+
+func (c *msgCtx) runEvalProgram(body *ast.BlockStmt, env map[string]any) (any, error) {
+	if body == nil {
+		return nil, nil
+	}
+	if len(body.List) > 200 {
+		return nil, errors.New("eval: demasiadas instrucciones")
+	}
+	var last any
+	for _, st := range body.List {
+		switch s := st.(type) {
+		case *ast.ExprStmt:
+			v, err := c.evalExpr(env, s.X)
+			if err != nil {
+				return nil, err
+			}
+			last = v
+		case *ast.AssignStmt:
+			if len(s.Lhs) != 1 || len(s.Rhs) != 1 {
+				return nil, errors.New("eval: usa asignaciones simples (x := valor)")
+			}
+			name, ok := s.Lhs[0].(*ast.Ident)
+			if !ok {
+				return nil, errors.New("eval: solo se puede asignar a una variable")
+			}
+			v, err := c.evalExpr(env, s.Rhs[0])
+			if err != nil {
+				return nil, err
+			}
+			env[name.Name] = v
+			last = v
+		default:
+			return nil, errors.New("eval: solo expresiones y asignaciones (sin if, for, func ni import)")
+		}
+	}
+	return last, nil
+}
+
+func (c *msgCtx) evalExpr(env map[string]any, e ast.Expr) (any, error) {
+	switch n := e.(type) {
+	case *ast.BasicLit:
+		switch n.Kind {
+		case token.STRING, token.CHAR:
+			return strconv.Unquote(n.Value)
+		case token.INT:
+			v, err := strconv.ParseInt(n.Value, 0, 64)
+			return float64(v), err
+		case token.FLOAT:
+			return strconv.ParseFloat(n.Value, 64)
+		}
+		return nil, fmt.Errorf("eval: literal no soportado %q", n.Value)
+	case *ast.Ident:
+		if v, ok := env[n.Name]; ok {
+			return v, nil
+		}
+		switch n.Name {
+		case "true":
+			return true, nil
+		case "false":
+			return false, nil
+		case "nil":
+			return nil, nil
+		}
+		return nil, fmt.Errorf("eval: variable desconocida %q", n.Name)
+	case *ast.ParenExpr:
+		return c.evalExpr(env, n.X)
+	case *ast.UnaryExpr:
+		v, err := c.evalExpr(env, n.X)
+		if err != nil {
+			return nil, err
+		}
+		switch n.Op {
+		case token.NOT:
+			return !truthy(v), nil
+		case token.SUB, token.ADD:
+			f, ok := toNumber(v)
+			if !ok {
+				return nil, errors.New("eval: ese operador necesita un número")
+			}
+			if n.Op == token.SUB {
+				return -f, nil
+			}
+			return f, nil
+		}
+		return nil, fmt.Errorf("eval: operador no soportado %s", n.Op)
+	case *ast.BinaryExpr:
+		if n.Op == token.LAND || n.Op == token.LOR {
+			left, err := c.evalExpr(env, n.X)
+			if err != nil {
+				return nil, err
+			}
+			if n.Op == token.LAND && !truthy(left) {
+				return false, nil
+			}
+			if n.Op == token.LOR && truthy(left) {
+				return true, nil
+			}
+			right, err := c.evalExpr(env, n.Y)
+			if err != nil {
+				return nil, err
+			}
+			return truthy(right), nil
+		}
+		left, err := c.evalExpr(env, n.X)
+		if err != nil {
+			return nil, err
+		}
+		right, err := c.evalExpr(env, n.Y)
+		if err != nil {
+			return nil, err
+		}
+		return evalBinary(n.Op, left, right)
+	case *ast.CallExpr:
+		id, ok := n.Fun.(*ast.Ident)
+		if !ok {
+			return nil, errors.New("eval: solo se llaman funciones simples, como texto(\"hola\")")
+		}
+		fn, ok := c.evalBuiltins()[id.Name]
+		if !ok {
+			return nil, fmt.Errorf("eval: función desconocida %q", id.Name)
+		}
+		args := make([]any, 0, len(n.Args))
+		for _, a := range n.Args {
+			v, err := c.evalExpr(env, a)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, v)
+		}
+		return fn(args)
+	}
+	return nil, errors.New("eval: expresión no soportada")
+}
+
+func evalBinary(op token.Token, a, b any) (any, error) {
+	switch op {
+	case token.ADD:
+		if _, ok := a.(string); ok {
+			return formatValue(a) + formatValue(b), nil
+		}
+		if _, ok := b.(string); ok {
+			return formatValue(a) + formatValue(b), nil
+		}
+	case token.EQL:
+		return equalValues(a, b), nil
+	case token.NEQ:
+		return !equalValues(a, b), nil
+	}
+
+	fa, oka := toNumber(a)
+	fb, okb := toNumber(b)
+	if !oka || !okb {
+		return nil, fmt.Errorf("eval: la operación %s necesita números", op)
+	}
+	switch op {
+	case token.ADD:
+		return fa + fb, nil
+	case token.SUB:
+		return fa - fb, nil
+	case token.MUL:
+		return fa * fb, nil
+	case token.QUO:
+		if fb == 0 {
+			return nil, errors.New("eval: división por cero")
+		}
+		return fa / fb, nil
+	case token.REM:
+		if fb == 0 {
+			return nil, errors.New("eval: división por cero")
+		}
+		return math.Mod(fa, fb), nil
+	case token.LSS:
+		return fa < fb, nil
+	case token.LEQ:
+		return fa <= fb, nil
+	case token.GTR:
+		return fa > fb, nil
+	case token.GEQ:
+		return fa >= fb, nil
+	}
+	return nil, fmt.Errorf("eval: operador no soportado %s", op)
+}
+
+func toNumber(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		return f, err == nil
+	}
+	return 0, false
+}
+
+func truthy(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case string:
+		return x != ""
+	}
+	if f, ok := toNumber(v); ok {
+		return f != 0
+	}
+	return true
+}
+
+func equalValues(a, b any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if fa, ok := toNumber(a); ok {
+		if fb, ok := toNumber(b); ok {
+			return fa == fb
+		}
+	}
+	return formatValue(a) == formatValue(b)
+}
+
+func formatValue(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "nil"
+	case string:
+		return x
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	}
+	return fmt.Sprint(v)
+}
+
+func (c *msgCtx) evalArg(args []any, i int) string {
+	if i < len(args) {
+		return formatValue(args[i])
+	}
+	return ""
+}
+
+// evalBuiltins son las únicas funciones disponibles en .eval. Todo lo demás
+// (leer archivos, lanzar procesos, importar paquetes) queda fuera a propósito.
+func (c *msgCtx) evalBuiltins() map[string]func([]any) (any, error) {
+	return map[string]func([]any) (any, error){
+		"texto": func(a []any) (any, error) {
+			c.reply(c.evalArg(a, 0))
+			return nil, nil
+		},
+		"responder": func(a []any) (any, error) {
+			c.reply(c.evalArg(a, 0))
+			return nil, nil
+		},
+		"imagen": func(a []any) (any, error) {
+			return nil, c.sendImageURL(c.evalArg(a, 0), c.evalArg(a, 1))
+		},
+		"video": func(a []any) (any, error) {
+			return nil, c.sendVideoURL(c.evalArg(a, 0), c.evalArg(a, 1))
+		},
+		"documento": func(a []any) (any, error) {
+			u := c.evalArg(a, 0)
+			name := c.evalArg(a, 1)
+			if name == "" {
+				name = filepath.Base(strings.Split(u, "?")[0])
+			}
+			data, err := fetchBytes(u, 40<<20)
+			if err != nil {
+				return nil, err
+			}
+			return nil, c.sendDocumentFile(data, name, c.evalArg(a, 2), http.DetectContentType(data))
+		},
+		"sticker": func(a []any) (any, error) {
+			data, err := fetchBytes(c.evalArg(a, 0), 12<<20)
+			if err != nil {
+				return nil, err
+			}
+			img, _, err := image.Decode(bytes.NewReader(data))
+			if err != nil {
+				return nil, errors.New("sticker: la imagen no es PNG, JPEG ni GIF")
+			}
+			webpData, err := makeSticker(img)
+			if err != nil {
+				return nil, err
+			}
+			return nil, c.sendSticker(webpData)
+		},
+		"reaccion": func(a []any) (any, error) {
+			return nil, c.react(c.evalArg(a, 0))
+		},
+		"http": func(a []any) (any, error) {
+			body, err := fetchBytes(c.evalArg(a, 0), 1<<20)
+			if err != nil {
+				return nil, err
+			}
+			return string(body), nil
+		},
+	}
+}
+
+// react pone una reacción al mensaje del dueño que disparó el comando.
+func (c *msgCtx) react(emoji string) error {
+	emoji = strings.TrimSpace(emoji)
+	if emoji == "" {
+		return errors.New("reaccion: emoji vacío")
+	}
+	if len(emoji) > 40 {
+		return errors.New("reaccion: emoji demasiado largo")
+	}
+	msg := c.client.BuildReaction(c.chat, c.sender, c.info.ID, emoji)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, err := c.client.SendMessage(ctx, c.chat, msg)
+	return err
 }
 
 // ─────────────────────────── Comandos: utilidades ───────────────────────────
@@ -6739,6 +7362,13 @@ func (c *msgCtx) cmdLetra() {
 	if !ok {
 		return
 	}
+
+	// LRCLIB primero: es rápido, no pide clave y entiende una búsqueda libre.
+	if head, lyrics, ok := lrclibLyrics(raw); ok {
+		c.sendLongText(head + "\n\n" + lyrics)
+		return
+	}
+
 	parts := strings.SplitN(raw, "-", 2)
 	if len(parts) < 2 {
 		c.reply("Uso: " + c.app.findCommand("letra").usage + "\nEjemplo: .letra Coldplay - Yellow")

@@ -194,12 +194,14 @@ o separado del comando: `#ping` y `# ping` funcionan igual.
 | `.ping` | Latencia de envío, uptime, versión y estado |
 | `.version` (`.ver`) | Versión, plataforma, uptime y estado de las actualizaciones |
 | `.update` | Con Go: `git pull` y recompila. Sin Go (hosting): baja el binario de la última release y reinicia (solo dueño si hay `OWNER_NUMBER`) |
+| `.eval <código>` | Solo el dueño: expresiones y asignaciones con `texto()`, `imagen()`, `video()`, `sticker()`, `documento()`, `reaccion()` y `http()` (sin bucles, funciones ni imports) |
 
 ### Multimedia y utilidades
 
 | Comando | Qué hace |
 |---------|----------|
 | `.sticker` | Imagen → sticker WebP 512×512 (responde a una imagen o mándala con el texto `.sticker`) |
+| `.toimg` | Sticker WebP → imagen PNG (responde al sticker) |
 | `.qr <texto>` | Genera un código QR como imagen |
 | `.clima <ciudad>` | Clima actual vía Open-Meteo (sin API key) |
 | `.encuesta pregunta \| op1 \| op2` | Crea una encuesta nativa de WhatsApp |
@@ -335,7 +337,7 @@ Todas usan APIs públicas gratuitas (ninguna necesita clave):
 | `.nombre <nombre>` | Edad, género y país probables |
 | `.feriados <código> [año]` | Feriados oficiales (ej. `.feriados CO`) |
 | `.producto <código>` | Info nutricional (Open Food Facts) |
-| `.musica <artista>` / `.letra <artista> - <canción>` | MusicBrainz y letras (Musixmatch, con lyrics.ovh y YOSOYYO de respaldo) |
+| `.musica <artista>` / `.letra <canción o artista>` | MusicBrainz y letras (LRCLIB primero, luego Musixmatch, lyrics.ovh y YOSOYYO) |
 | `.lrc <artista> - <canción>` | Letra sincronizada por Musixmatch, enviada como archivo `.lrc` |
 | `.bili <búsqueda>` | Busca videos en Bilibili (título, autor, duración y enlace) |
 | `.bilitop` | Animes en tendencia de Bilibili |
@@ -375,6 +377,7 @@ Todas usan APIs públicas gratuitas (ninguna necesita clave):
 | `.kick @usuario` | Expulsa del grupo |
 | `.mute` / `.unmute @usuario` | El bot ignora (o vuelve a atender) a ese usuario |
 | `.tagall [mensaje]` / `.hidetag [mensaje]` | Menciona a todo el grupo, visible u oculto |
+| `.grupo abrir \| cerrar \| bloquear \| desbloquear` | Abre o cierra el grupo (quién escribe) y su información |
 
 Para expulsar, el bot tiene que ser **administrador** del grupo.
 
@@ -407,6 +410,8 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 | `AI_DAILY_LIMIT` | `30`      | Usos de `.ai` por usuario y día |
 | `AUTO_UPDATE`  | `on`        | `off` desactiva la actualización automática desde las releases |
 | `UPDATE_INTERVAL` | `6`      | Horas entre comprobaciones de versión |
+| `CLEAN_INTERVAL` | `6`        | Horas entre limpiezas de archivos temporales |
+| `CLEAN_AFTER`  | `3`         | Horas que se conserva una descarga temporal |
 | `GITHUB_TOKEN` | —           | Token de solo lectura (permiso **Contents: Read**) para que `.update` y la actualización automática bajen la release si el repo es privado |
 | `YTDLP_PATH`   | `yt-dlp`    | Ruta o nombre del binario de yt-dlp |
 | `YTDLP_COOKIES` | —          | Ruta a un `cookies.txt` (Facebook/TikTok privados) |
