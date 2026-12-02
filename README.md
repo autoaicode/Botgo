@@ -57,7 +57,8 @@ Notas para hostings gratis:
   tendrás que vincular el bot otra vez en cada arranque.
 - `.update` detecta que no hay Go y descarga solo el binario de la última release (el ejecutable
   debe estar en una carpeta con permiso de escritura). Si el repositorio es privado, define
-  `GITHUB_TOKEN` con un token de solo lectura; si es público no hace falta.
+  `GITHUB_TOKEN` con un token de solo lectura y permiso **Contents: Read**; si es público no hace
+  falta. Sin ese permiso GitHub responde 404 aunque las releases existan.
 - `.tiktok`, `.kwai` y `.pinterest` funcionan en **Go puro**, sin instalar nada. `.play` y `.video`
   de YouTube/Facebook sí usan yt-dlp: sube el binario estático `yt-dlp_linux` (o
   `yt-dlp_linux_aarch64`) y define `YTDLP_PATH=./yt-dlp`. `.play` además necesita `ffmpeg` para
@@ -406,7 +407,7 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 | `AI_DAILY_LIMIT` | `30`      | Usos de `.ai` por usuario y día |
 | `AUTO_UPDATE`  | `on`        | `off` desactiva la actualización automática desde las releases |
 | `UPDATE_INTERVAL` | `6`      | Horas entre comprobaciones de versión |
-| `GITHUB_TOKEN` | —           | Token de solo lectura para que `.update` y la actualización automática bajen la release si el repo es privado |
+| `GITHUB_TOKEN` | —           | Token de solo lectura (permiso **Contents: Read**) para que `.update` y la actualización automática bajen la release si el repo es privado |
 | `YTDLP_PATH`   | `yt-dlp`    | Ruta o nombre del binario de yt-dlp |
 | `YTDLP_COOKIES` | —          | Ruta a un `cookies.txt` (Facebook/TikTok privados) |
 

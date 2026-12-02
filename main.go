@@ -83,7 +83,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.9.8"
+	botVersion = "1.9.9"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -172,6 +172,21 @@ func init() {
 	}
 }
 
+// quietWaLog tapa los avisos de whatsmeow que no aportan nada. Los "retry
+// receipts" de mensajes que ya salieron de la caché (lo normal tras un
+// reinicio o una reconexión) no se pueden reenviar, así que solo llenan la
+// consola con errores que no se pueden arreglar.
+type quietWaLog struct{ waLog.Logger }
+
+func (q quietWaLog) Sub(tag string) waLog.Logger { return quietWaLog{q.Logger.Sub(tag)} }
+
+func (q quietWaLog) Errorf(msg string, args ...any) {
+	if strings.Contains(msg, "Failed to handle retry receipt") {
+		return
+	}
+	q.Logger.Errorf(msg, args...)
+}
+
 // ─────────────────────────── App y estado ───────────────────────────
 
 type App struct {
@@ -222,7 +237,7 @@ func main() {
 	}
 
 	ctx := context.Background()
-	logger := waLog.Stdout("wa", logLevel, true)
+	logger := quietWaLog{waLog.Stdout("wa", logLevel, true)}
 
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		fatal("no se pudo crear la carpeta de sesión %q: %v", filepath.Dir(dbPath), err)
@@ -1584,9 +1599,16 @@ func fetchLatestRelease(timeout time.Duration) (tag, assetName, assetURL string,
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		return "", "", "", errors.New("no hay releases publicadas (o el repo es privado y falta GITHUB_TOKEN)")
+		// En un repo privado GitHub responde 404 aunque existan releases, para
+		// no revelar que existen: sin token esto casi siempre es falta de token.
+		if githubToken == "" {
+			return "", "", "", errors.New("el repositorio es privado y falta GITHUB_TOKEN: crea un token con permiso Contents: Read y expórtalo antes de arrancar")
+		}
+		return "", "", "", errors.New("GitHub no encontró la release: revisa que haya una publicada y que el token tenga permiso Contents: Read")
+	case http.StatusUnauthorized:
+		return "", "", "", errors.New("GITHUB_TOKEN no es válido o venció: genera otro con permiso Contents: Read")
 	default:
-		return "", "", "", fmt.Errorf("GitHub respondió HTTP %d. Si el repositorio es privado, define `GITHUB_TOKEN`.", resp.StatusCode)
+		return "", "", "", fmt.Errorf("GitHub respondió HTTP %d. Si el repositorio es privado, define GITHUB_TOKEN.", resp.StatusCode)
 	}
 
 	var rel ghRelease
@@ -1745,6 +1767,11 @@ func startAutoUpdater(app *App) {
 		return
 	}
 	fmt.Printf("🔄 Actualización automática activa (revisa cada %.0f h).\n", updateEvery.Hours())
+	if githubToken == "" {
+		fmt.Println("🔓 Sin GITHUB_TOKEN: solo funciona si el repositorio de las releases es público.")
+	} else {
+		fmt.Println("🔐 GITHUB_TOKEN configurado para consultar las releases.")
+	}
 
 	go func() {
 		// No se toca nada hasta que la sesión de WhatsApp esté conectada: en
