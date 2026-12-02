@@ -88,7 +88,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.10.0"
+	botVersion = "1.10.1"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -4917,22 +4917,228 @@ func (c *msgCtx) cmdFacebook() {
 	if !ok {
 		return
 	}
+	if !looksLikeLink(link) {
+		c.reply("🔗 Facebook no tiene búsqueda por texto: mándame el enlace del video o reel.")
+		return
+	}
+	if i := strings.IndexAny(link, " \t"); i > 0 {
+		link = link[:i]
+	}
+	if !strings.HasPrefix(strings.ToLower(link), "http") {
+		link = "https://" + strings.TrimLeft(link, "/")
+	}
 	c.reply("⬇️ Descargando de *Facebook*...")
-	res, err := yosoJSON("/api/facebook", map[string]string{"url": link}, 120*time.Second)
+
+	// 1) Se lee la página pública y se sacan los enlaces HD/SD incrustados
+	// (misma idea que el scraper fbdl.js de Kersio): sin API y sin cookies.
+	media, title, err := facebookDirect(link)
+	var fallos []string
+	for _, m := range media {
+		cap := "🎬 " + firstText(title, "Facebook")
+		if m.quality != "" {
+			cap += " (" + m.quality + ")"
+		}
+		if err := c.sendVideoURL(m.url, cap); err != nil {
+			fallos = append(fallos, m.quality+": "+err.Error())
+			continue
+		}
+		return
+	}
+
+	// 2) Si el scraping no dio nada, se intenta la API de YOSOYYO.
+	res, apiErr := yosoJSON("/api/facebook", map[string]string{"url": link}, 120*time.Second)
+	if apiErr == nil {
+		result := jm(res)
+		links := jm(result["links"])
+		if video := firstText(jtext(links["HD"]), jtext(links["SD"])); video != "" {
+			if err := c.sendVideoURL(video, "🎬 "+firstText(jtext(result["title"]), "Facebook")); err == nil {
+				return
+			} else {
+				fallos = append(fallos, "API: "+err.Error())
+			}
+		}
+	}
+
+	if len(fallos) > 0 {
+		c.reply("❌ No pude bajar el video: " + clampText(strings.Join(fallos, " | "), 600))
+		return
+	}
+	msg := "❌ No encontré el video en ese enlace de Facebook. Revisa que sea público."
 	if err != nil {
-		c.fail(err)
-		return
+		msg += "\nℹ️ " + clampText(err.Error(), 300)
 	}
-	result := jm(res)
-	links := jm(result["links"])
-	video := firstText(jtext(links["HD"]), jtext(links["SD"]))
-	if video == "" {
-		c.reply("❌ No encontré el video en ese enlace de Facebook.")
-		return
+	c.reply(msg)
+}
+
+// ── Facebook directo (scraper de la página pública, sin API) ──
+
+var (
+	fbHDKeys = []string{"browser_native_hd_url", "playable_url_quality_hd", "hd_src_no_ratelimit", "hd_src"}
+	fbSDKeys = []string{"browser_native_sd_url", "playable_url", "sd_src_no_ratelimit", "sd_src"}
+
+	fbIDRes = []*regexp.Regexp{
+		regexp.MustCompile(`[?&]v=(\d{8,})`),
+		regexp.MustCompile(`/(?:reel|videos?)/(\d{8,})`),
+		regexp.MustCompile(`media_id=(\d{8,})`),
+		regexp.MustCompile(`"video_id"\s*:\s*"(\d{8,})"`),
+		regexp.MustCompile(`"videoId"\s*:\s*"(\d{8,})"`),
 	}
-	if err := c.sendVideoURL(video, "🎬 "+firstText(jtext(result["title"]), "Facebook")); err != nil {
-		c.fail(err)
+
+	fbViewsRe     = regexp.MustCompile(`(?i)^[\d.,]+\s*[KMB]?\s*(?:de\s+)?(?:views?|visualizaciones|reproducciones)\s*[·|]\s*`)
+	fbReactionsRe = regexp.MustCompile(`(?i)^[\d.,]+\s*[KMB]?\s*(?:de\s+)?(?:reactions?|reacciones)\s*[·|]\s*`)
+
+	// fbUnesc deshace los escapes con los que Facebook mete las URLs en el JSON
+	// incrustado (\/ , \u0025 , \u0026 ...).
+	fbUnesc = strings.NewReplacer(
+		`\/`, "/",
+		`\u0025`, "%", `\u0026`, "&", `\u003D`, "=", `\u003F`, "?", `\u003A`, ":",
+		`\u002F`, "/", `\u002f`, "/", `\u0023`, "#", `\u0024`, "$",
+	)
+)
+
+// fbMediaLink es un candidato de descarga: calidad (HD/SD) y URL directa.
+type fbMediaLink struct {
+	quality string
+	url     string
+}
+
+// fbAgents son los User-Agent con los que se prueba la página; Facebook sirve
+// HTML distinto a cada uno y a veces solo uno trae los enlaces del video.
+var fbAgents = []string{
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+	browserUA,
+	"facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+}
+
+// fbGetPage descarga una página con el User-Agent indicado y devuelve el
+// estado, la URL final (tras redirecciones) y el HTML.
+func fbGetPage(u, ua string) (int, string, string, error) {
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return 0, "", "", err
 	}
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
+	resp, err := mediaHTTP.Do(req)
+	if err != nil {
+		return 0, "", "", err
+	}
+	defer resp.Body.Close()
+	page, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return resp.StatusCode, "", "", err
+	}
+	return resp.StatusCode, resp.Request.URL.String(), string(page), nil
+}
+
+// fbMeta lee el content de un <meta property|name="prop">, en cualquier orden.
+func fbMeta(page, prop string) string {
+	p := regexp.QuoteMeta(prop)
+	for _, re := range []*regexp.Regexp{
+		regexp.MustCompile(`(?i)<meta[^>]+(?:property|name)=["']` + p + `["'][^>]+content=["']([^"']*)["']`),
+		regexp.MustCompile(`(?i)<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']` + p + `["']`),
+	} {
+		if m := re.FindStringSubmatch(page); len(m) == 2 {
+			return htmlReplacer.Replace(m[1])
+		}
+	}
+	return ""
+}
+
+// fbPickJSON busca la primera clave del JSON incrustado que tenga valor texto.
+func fbPickJSON(page string, keys []string) string {
+	for _, k := range keys {
+		re := regexp.MustCompile(`"` + regexp.QuoteMeta(k) + `"\s*:\s*"([^"]+)"`)
+		if m := re.FindStringSubmatch(page); len(m) == 2 {
+			return fbUnesc.Replace(m[1])
+		}
+	}
+	return ""
+}
+
+// fbExtractID saca el id numérico del video para reintentar en /watch y /embed.
+func fbExtractID(s string) string {
+	for _, re := range fbIDRes {
+		if m := re.FindStringSubmatch(s); len(m) == 2 {
+			return m[1]
+		}
+	}
+	return ""
+}
+
+// fbCleanTitle quita el "1,2 M de visualizaciones ·" que Facebook antepone.
+func fbCleanTitle(t string) string {
+	t = fbViewsRe.ReplaceAllString(t, "")
+	t = fbReactionsRe.ReplaceAllString(t, "")
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(t), "|"))
+}
+
+// facebookDirect recorre la página original y, si hace falta, /watch y /embed
+// con varios User-Agent hasta encontrar los enlaces HD/SD del video.
+func facebookDirect(link string) ([]fbMediaLink, string, error) {
+	type target struct {
+		u      string
+		agents []string
+	}
+	queue := []target{{u: link, agents: fbAgents}}
+	vistos := map[string]bool{link: true}
+	var title, primerError string
+
+	for i := 0; i < len(queue) && i < 12; i++ {
+		t := queue[i]
+		for _, ua := range t.agents {
+			status, finalURL, page, err := fbGetPage(t.u, ua)
+			if err != nil {
+				if primerError == "" {
+					primerError = err.Error()
+				}
+				continue
+			}
+			if title == "" {
+				title = fbCleanTitle(firstText(fbMeta(page, "og:title"), fbMeta(page, "og:description")))
+			}
+
+			var media []fbMediaLink
+			vistas := map[string]bool{}
+			add := func(quality, u string) {
+				if u == "" || vistas[u] || !strings.HasPrefix(u, "http") || strings.Contains(u, "lookaside.fbsbx.com") {
+					return
+				}
+				vistas[u] = true
+				media = append(media, fbMediaLink{quality: quality, url: u})
+			}
+			add("HD", fbPickJSON(page, fbHDKeys))
+			add("SD", fbPickJSON(page, fbSDKeys))
+			add("SD", firstText(fbMeta(page, "og:video:secure_url"), fbMeta(page, "og:video:url"), fbMeta(page, "og:video")))
+			if len(media) > 0 {
+				return media, title, nil
+			}
+
+			id := firstText(fbExtractID(finalURL), fbExtractID(page))
+			if id != "" {
+				for _, extra := range []string{
+					"https://www.facebook.com/watch/?v=" + id,
+					"https://www.facebook.com/video/embed?video_id=" + id,
+					"https://m.facebook.com/watch/?v=" + id,
+				} {
+					if !vistos[extra] {
+						vistos[extra] = true
+						queue = append(queue, target{u: extra, agents: fbAgents[:2]})
+					}
+				}
+			}
+			if primerError == "" && status != http.StatusOK {
+				primerError = fmt.Sprintf("la página respondió HTTP %d", status)
+			}
+		}
+	}
+
+	if primerError != "" {
+		return nil, title, errors.New(primerError)
+	}
+	return nil, title, nil
 }
 
 func (c *msgCtx) cmdFbstalk() {

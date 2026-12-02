@@ -264,7 +264,7 @@ ni yt-dlp.
 | Comando | Qué hace |
 |---------|----------|
 | `.instagram <enlace>` | Foto o video de un post de Instagram (hasta 4 medios en álbum) |
-| `.facebook <enlace>` | Video de Facebook o reel en HD/SD |
+| `.facebook <enlace>` | Video de Facebook o reel en HD/SD (lee la página pública y usa la API solo si falla) |
 | `.fbstalk <enlace>` | Info de un video o perfil de Facebook |
 | `.spotify <búsqueda>` | Busca canciones en Spotify con duración y enlace |
 | `.spotifydl <enlace>` | Baja una canción de Spotify como audio |
