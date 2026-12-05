@@ -160,21 +160,34 @@ gratuitos donde no se puede instalar nada.
 
 #### `.eval` en la práctica
 
-```go
-codeContent := "const greet = (name) => 1;"
-client.SendMessage(ctx, m.Info.Chat, &waProto.Message{Conversation: proto.String("```javascript\n" + codeContent + "\n```")})
+`#eval` ejecuta **JavaScript de verdad** con un motor dentro del bot (goja, en Go puro: no lanza
+`node` ni ningún otro proceso) y un puente a WhatsApp, al estilo del eval de los bots de Node:
+
+```js
+const greet = (name) => {
+  return `¡Hola ${name}!`;
+};
+
+console.log(greet("Mundo")); // manda "¡Hola Mundo!" al chat
 ```
 
-- Atajos: `texto("hola")` manda un mensaje normal y `codigo("javascript", code)` manda un bloque
-  con ese lenguaje.
-- `console.log(…)` manda el texto igual que `texto(…)`.
-- El JavaScript no se ejecuta dentro del intérprete: no hay `eval` en Go. Un script JS (`const`,
-  `=>`, `console.log`) se manda tal cual con `codigo("javascript", code)`, y `#eval` no lanza
-  `node` ni ningún otro proceso.
-- Se puede pegar el código dentro de un bloque ```…``` (con o sin lenguaje: ```go, ```js…) y
-  escribir las cadenas `"…"` en varias líneas sin escaparlas: los saltos se convierten solos.
-- Sigue sin haber `if`, `for`, `func` ni `import`: se ejecutan expresiones, `x := valor`,
-  `var/const x = valor` y llamadas.
+- Una expresión suelta devuelve su valor (`#eval 40 + 2` responde `42`) y un objeto se muestra
+  como JSON.
+- `print(…)` y `console.log(…)` mandan el texto al chat (hasta 30 mensajes por ejecución).
+- `conn` (`client` y `sock` son el mismo objeto): `conn.reply(m.chat, "hola")`,
+  `await conn.sendMessage(m.chat, {text: "hola"})`,
+  `{image: "https://…/foto.jpg", caption: "pie"}`, `{video: "https://…/video.mp4", caption: "…"}`,
+  `{react: "🔥"}`.
+- `m` trae `chat`, `sender`, `text`, `cmd`/`command`, `args`, `isGroup` y `pushName`.
+  En grupos también está `groupMetadata` (`id`, `subject`, `topic`, `participants`).
+- `await http(url)` descarga una URL y devuelve el cuerpo como texto; `sleep(ms)` espera.
+  Variables sueltas: `chat`, `sender`, `version`, `now()`.
+- Acepta `await`, `return`, bucles, funciones y clases; el código puede venir dentro de un bloque
+  ```…``` (con o sin lenguaje) y sin tope de tamaño. Tiempo máximo por ejecución: 30 s.
+- No hay `require`, `process`, `import` ni sistema de archivos: el JavaScript solo habla con
+  WhatsApp y con `http()`.
+- Sin `OWNER_NUMBER` lo puede usar cualquiera, igual que `.update` y `.stop`; con dueño
+  configurado, solo él.
 
 ### Errores: cada fallo queda en el repositorio
 
@@ -225,7 +238,7 @@ o separado del comando: `#ping` y `# ping` funcionan igual.
 | `.ping` | Latencia de envío, uptime, versión y estado |
 | `.version` (`.ver`) | Versión, plataforma, uptime y estado de las actualizaciones |
 | `.update` | Con Go: `git pull` y recompila. Sin Go (hosting): baja el binario de la última release y reinicia (solo dueño si hay `OWNER_NUMBER`) |
-| `.eval <código>` | Solo el dueño (sin `OWNER_NUMBER` lo puede usar cualquiera): expresiones, asignaciones y llamadas sin tope de tamaño. Atajos `texto()`, `enviar()`, `codigo(lenguaje, texto)`, `bloque()`, `imagen()`, `video()`, `sticker()`, `documento()`, `reaccion()`, `http()`; también la forma larga `client.SendMessage(ctx, m.Info.Chat, &waProto.Message{Conversation: proto.String("hola")})` y `console.log(…)` |
+| `.eval <código>` | Solo el dueño (sin `OWNER_NUMBER` lo puede usar cualquiera): ejecuta JavaScript con `print`/`console.log`, `conn.reply`, `conn.sendMessage({text, image, video, react})`, `m`, `groupMetadata`, `http(url)` y `await`; no hay `node`, `require` ni archivos |
 
 ### Multimedia y utilidades
 

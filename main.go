@@ -42,9 +42,6 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"html"
 	"image"
 	"image/color"
@@ -73,6 +70,7 @@ import (
 	"time"
 
 	"github.com/KarpelesLab/gowebp"
+	"github.com/dop251/goja"
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
@@ -89,7 +87,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.12.1"
+	botVersion = "1.13.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -980,7 +978,7 @@ func (app *App) initCommands() {
 	add(&command{name: "stop", aliases: []string{"apagar", "detener", "salir"}, usage: ".stop",
 		desc: "Apaga el bot y cierra Termux (pide confirmación y/n en la consola)", cat: "General", ownerOnly: true, run: (*msgCtx).cmdStop})
 	add(&command{name: "eval", aliases: []string{"evaluar", "exec"}, usage: ".eval <código>",
-		desc: "Ejecuta expresiones y manda mensajes (solo el dueño, o cualquiera si no hay OWNER_NUMBER)", cat: "General", ownerOnly: true, run: (*msgCtx).cmdEval})
+		desc: "Ejecuta JavaScript con acceso a WhatsApp (solo el dueño, o cualquiera si no hay OWNER_NUMBER)", cat: "General", ownerOnly: true, run: (*msgCtx).cmdEval})
 
 	// Stickers y utilidades
 	add(&command{name: "sticker", aliases: []string{"s", "stiker"}, usage: ".sticker (responde a una imagen o video)",
@@ -3977,12 +3975,21 @@ func (c *msgCtx) cmdToImg() {
 
 // ─────────────────────────── Comandos: eval ───────────────────────────
 
-// cmdEval ejecuta un programa diminuto de Go (expresiones, asignaciones y
-// llamadas) con funciones para mandar mensajes. No hay tope de tamaño ni de
-// instrucciones: además de los atajos (texto, imagen, js…) acepta la forma
-// larga de whatsmeow, por ejemplo
+const (
+	evalTimeout   = 30 * time.Second
+	evalMaxPrints = 30
+	evalMaxText   = 6000
+)
+
+// cmdEval ejecuta JavaScript de verdad: el motor goja corre dentro del propio
+// bot (nada de lanzar node ni otros procesos) con un puente a WhatsApp, al
+// estilo del eval de los bots de Node:
 //
-//	client.SendMessage(ctx, m.Info.Chat, &waProto.Message{Conversation: proto.String("hola")})
+//	print("hola")
+//	conn.reply(m.chat, "hola")
+//	await conn.sendMessage(m.chat, {text: "hola"})
+//	await conn.sendMessage(m.chat, {image: "https://…/foto.jpg", caption: "pie"})
+//	(await http("https://api…")).slice(0, 200)
 func (c *msgCtx) cmdEval() {
 	// Sin OWNER_NUMBER no hay dueño posible: el comando queda abierto, igual
 	// que .update y .stop. Si hay dueño configurado, solo él puede usarlo.
@@ -3991,668 +3998,321 @@ func (c *msgCtx) cmdEval() {
 		return
 	}
 
-	code := evalCleanCode(c.args)
-	if code == "" {
+	code := evalStripFence(c.args)
+	if strings.TrimSpace(code) == "" {
 		p := string(prefixes[0])
-		c.reply("Uso: " + c.app.findCommand("eval").usage +
-			"\n\n• " + p + "eval texto(\"hola\")" +
-			"\n• " + p + "eval codigo(\"javascript\", \"const x = 1\")" +
-			"\n• " + p + "eval client.SendMessage(ctx, m.Info.Chat, &waProto.Message{Conversation: proto.String(\"hola\")})" +
-			"\n• " + p + "eval imagen(\"https://…/foto.jpg\", \"pie de foto\")" +
-			"\n• " + p + "eval sticker(\"https://…/foto.png\")" +
-			"\n• " + p + "eval documento(\"https://…/archivo.pdf\")" +
-			"\n• " + p + "eval reaccion(\"🔥\")" +
-			"\n• " + p + "eval http(\"https://api…\")" +
-			"\n\nPuedes pegar el código dentro de un bloque ```…``` y escribir cadenas en varias\nlíneas sin escaparlas." +
-			"\nVariables: *chat*, *autor*, *version*, *ahora*, *m*, *client* y *console*.")
+		c.reply("Uso: " + c.app.findCommand("eval").usage + " (JavaScript)" +
+			"\n\n• " + p + "eval print(\"hola\")" +
+			"\n• " + p + "eval conn.reply(m.chat, \"hola desde el bot\")" +
+			"\n• " + p + "eval await conn.sendMessage(m.chat, {text: \"hola\"})" +
+			"\n• " + p + "eval await conn.sendMessage(m.chat, {image: \"https://…/foto.jpg\", caption: \"pie\"})" +
+			"\n• " + p + "eval (await http(\"https://api…\")).slice(0, 200)" +
+			"\n• " + p + "eval groupMetadata?.subject ?? \"esto no es un grupo\"" +
+			"\n\nPega el código dentro de un bloque ```…``` si quieres: acepta varias\n" +
+			"líneas, await, bucles y funciones (sin tope de tamaño). Tiempo máximo " +
+			evalTimeout.String() + "." +
+			"\nDisponibles: *print*, *console.log*, *m*, *conn* (reply, sendMessage, react), *http(url)*, *sleep(ms)*, *chat*, *sender*, *version*, *groupMetadata*." +
+			"\nNo hay require, process, ni acceso a archivos: el JavaScript solo puede hablar con WhatsApp y con http().")
 		return
 	}
 
-	file, err := parser.ParseFile(token.NewFileSet(), "eval.go", "package eval\nfunc main() {\n"+code+"\n}\n", 0)
+	c.runEvalJS(code)
+}
+
+// evalStripFence quita el bloque ``` con el que suele venir el código pegado.
+func evalStripFence(code string) string {
+	code = strings.TrimSpace(code)
+	if !strings.HasPrefix(code, "```") {
+		return code
+	}
+	if i := strings.IndexByte(code, '\n'); i >= 0 {
+		code = code[i+1:]
+	} else {
+		code = strings.TrimPrefix(code, "```")
+	}
+	code = strings.TrimSpace(code)
+	code = strings.TrimSuffix(code, "```")
+	return strings.TrimSpace(code)
+}
+
+// evalRuntime es un intérprete de JavaScript por cada .eval.
+type evalRuntime struct {
+	vm     *goja.Runtime
+	ctx    *msgCtx
+	prints int
+}
+
+func (c *msgCtx) runEvalJS(code string) {
+	rt := &evalRuntime{vm: goja.New(), ctx: c}
+	rt.installGlobals()
+
+	// Primero se prueba el código tal cual: así una expresión suelta devuelve su
+	// valor, como en la consola. Si usa await o return, se envuelve en una
+	// función async (el return devuelve el valor).
+	prog, err := goja.Compile("eval.js", code, false)
 	if err != nil {
-		c.reply("❌ Error de sintaxis:\n" + codeBlock(err.Error(), 600))
-		return
-	}
-	var body *ast.BlockStmt
-	if len(file.Decls) == 1 {
-		if fn, ok := file.Decls[0].(*ast.FuncDecl); ok {
-			body = fn.Body
-		}
-	}
-
-	res, err := c.runEvalProgram(body, c.evalEnv())
-	if err != nil {
-		c.reply("❌ " + err.Error())
-		return
-	}
-
-	switch v := res.(type) {
-	case nil:
-		_ = c.react("✅")
-	case string:
-		if strings.TrimSpace(v) == "" {
-			_ = c.react("✅")
+		wrapped, wrappedErr := goja.Compile("eval.js", "(async function(){"+code+"\n})()", false)
+		if wrappedErr != nil {
+			c.reply("❌ Error de sintaxis:\n" + codeBlock(evalErrorText(wrappedErr), 900))
 			return
 		}
-		c.sendLongText(v)
-	default:
-		c.reply(formatValue(v))
+		prog = wrapped
+	}
+
+	timer := time.AfterFunc(evalTimeout, func() {
+		rt.vm.Interrupt("tiempo agotado (" + evalTimeout.String() + ")")
+	})
+	defer timer.Stop()
+
+	v, err := rt.vm.RunProgram(prog)
+	if err != nil {
+		c.reply("❌ " + codeBlock(evalErrorText(err), 900))
+		return
+	}
+
+	res, err := rt.resolve(v)
+	if err != nil {
+		c.reply("❌ " + codeBlock(err.Error(), 900))
+		return
+	}
+	if res == nil || goja.IsUndefined(res) || goja.IsNull(res) {
+		_ = c.react("✅")
+		return
+	}
+	text := rt.format(res)
+	if strings.TrimSpace(text) == "" {
+		_ = c.react("✅")
+		return
+	}
+	c.sendLongText(text)
+}
+
+// resolve espera la promesa que devuelve el envoltorio async.
+func (rt *evalRuntime) resolve(v goja.Value) (goja.Value, error) {
+	p, ok := v.Export().(*goja.Promise)
+	if !ok {
+		return v, nil
+	}
+	switch p.State() {
+	case goja.PromiseStateFulfilled:
+		return p.Result(), nil
+	case goja.PromiseStateRejected:
+		return nil, errors.New(rt.format(p.Result()))
+	}
+	return nil, errors.New("la promesa quedó pendiente: lo único asíncrono disponible es http()")
+}
+
+// installGlobals monta lo que ve el código: print, console, m, conn, http…
+func (rt *evalRuntime) installGlobals() {
+	vm, c := rt.vm, rt.ctx
+
+	show := func(call goja.FunctionCall) goja.Value {
+		parts := make([]string, 0, len(call.Arguments))
+		for _, a := range call.Arguments {
+			parts = append(parts, rt.format(a))
+		}
+		text := strings.Join(parts, " ")
+		if rt.prints < evalMaxPrints && strings.TrimSpace(text) != "" {
+			rt.prints++
+			c.reply(clampText(text, evalMaxText))
+		}
+		return goja.Undefined()
+	}
+	_ = vm.Set("print", show)
+	console := vm.NewObject()
+	for _, name := range []string{"log", "error", "warn", "info", "debug"} {
+		_ = console.Set(name, show)
+	}
+	_ = vm.Set("console", console)
+
+	m := vm.NewObject()
+	_ = m.Set("chat", c.chat.String())
+	_ = m.Set("from", c.chat.String())
+	_ = m.Set("sender", c.sender.String())
+	_ = m.Set("text", c.text)
+	_ = m.Set("command", c.cmd)
+	_ = m.Set("args", strings.Fields(c.args))
+	_ = m.Set("isGroup", c.chat.Server == types.GroupServer)
+	_ = m.Set("pushName", c.info.PushName)
+	_ = m.Set("exp", 0)
+	_ = vm.Set("m", m)
+
+	if c.grp != nil {
+		gm := vm.NewObject()
+		_ = gm.Set("id", c.chat.String())
+		_ = gm.Set("subject", c.grp.Name)
+		_ = gm.Set("topic", c.grp.Topic)
+		parts := make([]any, 0, len(c.grp.Participants))
+		for _, p := range c.grp.Participants {
+			admin := ""
+			if p.IsSuperAdmin {
+				admin = "superadmin"
+			} else if p.IsAdmin {
+				admin = "admin"
+			}
+			parts = append(parts, map[string]any{
+				"id":    p.JID.String(),
+				"name":  p.DisplayName,
+				"admin": admin,
+			})
+		}
+		_ = gm.Set("participants", parts)
+		_ = vm.Set("groupMetadata", gm)
+	}
+
+	_ = vm.Set("chat", c.chat.String())
+	_ = vm.Set("sender", c.sender.String())
+	_ = vm.Set("version", botVersion)
+	_ = vm.Set("now", func(goja.FunctionCall) goja.Value { return vm.ToValue(time.Now().UnixMilli()) })
+	_ = vm.Set("sleep", func(call goja.FunctionCall) goja.Value {
+		ms := call.Argument(0).ToInteger()
+		if ms > 0 && ms <= int64(evalTimeout/time.Millisecond) {
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		}
+		return goja.Undefined()
+	})
+	_ = vm.Set("http", func(call goja.FunctionCall) goja.Value {
+		body, err := fetchBytes(call.Argument(0).String(), 8<<20)
+		if err != nil {
+			panic(vm.NewTypeError(err.Error()))
+		}
+		return vm.ToValue(string(body))
+	})
+
+	textArg := func(call goja.FunctionCall) string {
+		if len(call.Arguments) == 0 {
+			return ""
+		}
+		return rt.format(call.Arguments[len(call.Arguments)-1])
+	}
+	sendText := func(call goja.FunctionCall) goja.Value {
+		if text := textArg(call); strings.TrimSpace(text) != "" {
+			c.reply(clampText(text, evalMaxText))
+		}
+		return goja.Undefined()
+	}
+
+	conn := vm.NewObject()
+	_ = conn.Set("reply", sendText)
+	_ = conn.Set("sendText", sendText)
+	_ = conn.Set("sendMessage", func(call goja.FunctionCall) goja.Value {
+		if len(call.Arguments) == 0 {
+			panic(vm.NewTypeError("sendMessage: falta el contenido"))
+		}
+		if err := rt.sendContent(call.Arguments[len(call.Arguments)-1]); err != nil {
+			panic(vm.NewTypeError(err.Error()))
+		}
+		return goja.Undefined()
+	})
+	_ = conn.Set("react", func(call goja.FunctionCall) goja.Value {
+		if err := c.react(textArg(call)); err != nil {
+			panic(vm.NewTypeError(err.Error()))
+		}
+		return goja.Undefined()
+	})
+	_ = vm.Set("conn", conn)
+	_ = vm.Set("client", conn)
+	_ = vm.Set("sock", conn)
+
+	// Atajos y el formateador que usa el bot para enseñar resultados.
+	if _, err := vm.RunString(`
+		globalThis.texto = function (t) { return conn.reply(m.chat, String(t)) };
+		globalThis.codigo = function (lang, body) {
+			if (body === undefined) { body = lang; lang = "" }
+			return conn.reply(m.chat, "\u0060\u0060\u0060" + lang + "\n" + String(body) + "\n\u0060\u0060\u0060")
+		};
+		globalThis.__fmt = function (v) {
+			try { return JSON.stringify(v, null, 2) } catch (e) { return String(v) }
+		};
+	`); err != nil {
+		c.reply("❌ no pude preparar el intérprete: " + err.Error())
 	}
 }
 
-func (c *msgCtx) runEvalProgram(body *ast.BlockStmt, env map[string]any) (any, error) {
-	if body == nil {
-		return nil, nil
+// sendContent entiende lo que se le pasa a conn.sendMessage: texto suelto o
+// un objeto {text}, {image, caption}, {video, caption} o {react}.
+func (rt *evalRuntime) sendContent(v goja.Value) error {
+	c := rt.ctx
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return errors.New("sendMessage: falta el contenido")
 	}
-	var last any
-	for _, st := range body.List {
-		switch s := st.(type) {
-		case *ast.ExprStmt:
-			v, err := c.evalExpr(env, s.X)
-			if err != nil {
-				return nil, err
-			}
-			last = v
-		case *ast.AssignStmt:
-			if len(s.Lhs) != 1 || len(s.Rhs) != 1 {
-				return nil, errors.New("eval: usa una asignación por línea (x := valor)")
-			}
-			name, ok := s.Lhs[0].(*ast.Ident)
-			if !ok {
-				return nil, errors.New("eval: solo se puede asignar a una variable")
-			}
-			v, err := c.evalExpr(env, s.Rhs[0])
-			if err != nil {
-				return nil, err
-			}
-			env[name.Name] = v
-			last = v
-		case *ast.DeclStmt:
-			// const/var de una línea: const codeContent = "…"
-			gen, ok := s.Decl.(*ast.GenDecl)
-			if !ok || len(gen.Specs) != 1 {
-				return nil, errors.New("eval: declaración no soportada")
-			}
-			vs, ok := gen.Specs[0].(*ast.ValueSpec)
-			if !ok || len(vs.Names) != 1 || len(vs.Values) != 1 {
-				return nil, errors.New("eval: usa una variable por línea (var x = valor)")
-			}
-			v, err := c.evalExpr(env, vs.Values[0])
-			if err != nil {
-				return nil, err
-			}
-			env[vs.Names[0].Name] = v
-			last = v
-		default:
-			return nil, errors.New("eval: instrucción no soportada (sin if, for, func ni import)")
-		}
-	}
-	return last, nil
-}
-
-func (c *msgCtx) evalExpr(env map[string]any, e ast.Expr) (any, error) {
-	switch n := e.(type) {
-	case *ast.BasicLit:
-		switch n.Kind {
-		case token.STRING, token.CHAR:
-			return strconv.Unquote(n.Value)
-		case token.INT:
-			v, err := strconv.ParseInt(n.Value, 0, 64)
-			return float64(v), err
-		case token.FLOAT:
-			return strconv.ParseFloat(n.Value, 64)
-		}
-		return nil, fmt.Errorf("eval: literal no soportado %q", n.Value)
-	case *ast.Ident:
-		if v, ok := env[n.Name]; ok {
-			return v, nil
-		}
-		switch n.Name {
-		case "true":
-			return true, nil
-		case "false":
-			return false, nil
-		case "nil":
-			return nil, nil
-		}
-		return nil, fmt.Errorf("eval: variable desconocida %q", n.Name)
-	case *ast.ParenExpr:
-		return c.evalExpr(env, n.X)
-	case *ast.SelectorExpr:
-		// m.Info.Chat, client.SendMessage, proto.String…
-		obj, err := c.evalExpr(env, n.X)
-		if err != nil {
-			return nil, err
-		}
-		return evalLookup(obj, n.Sel.Name)
-	case *ast.CompositeLit:
-		// &waProto.Message{Conversation: proto.String("hola")}
-		kind := ""
-		switch t := n.Type.(type) {
-		case *ast.SelectorExpr:
-			kind = t.Sel.Name
-		case *ast.Ident:
-			kind = t.Name
-		}
-		fields := make(map[string]any, len(n.Elts))
-		for _, el := range n.Elts {
-			kv, ok := el.(*ast.KeyValueExpr)
-			if !ok {
-				return nil, errors.New("eval: escribe los campos con nombre (Campo: valor)")
-			}
-			key, ok := kv.Key.(*ast.Ident)
-			if !ok {
-				return nil, errors.New("eval: nombre de campo no válido")
-			}
-			v, err := c.evalExpr(env, kv.Value)
-			if err != nil {
-				return nil, err
-			}
-			fields[key.Name] = v
-		}
-		return evalMessage{kind: kind, fields: fields}, nil
-	case *ast.UnaryExpr:
-		v, err := c.evalExpr(env, n.X)
-		if err != nil {
-			return nil, err
-		}
-		switch n.Op {
-		case token.AND:
-			// &algo: en .eval la dirección no hace falta, se usa el valor.
-			return v, nil
-		case token.NOT:
-			return !truthy(v), nil
-		case token.SUB, token.ADD:
-			f, ok := toNumber(v)
-			if !ok {
-				return nil, errors.New("eval: ese operador necesita un número")
-			}
-			if n.Op == token.SUB {
-				return -f, nil
-			}
-			return f, nil
-		}
-		return nil, fmt.Errorf("eval: operador no soportado %s", n.Op)
-	case *ast.BinaryExpr:
-		if n.Op == token.LAND || n.Op == token.LOR {
-			left, err := c.evalExpr(env, n.X)
-			if err != nil {
-				return nil, err
-			}
-			if n.Op == token.LAND && !truthy(left) {
-				return false, nil
-			}
-			if n.Op == token.LOR && truthy(left) {
-				return true, nil
-			}
-			right, err := c.evalExpr(env, n.Y)
-			if err != nil {
-				return nil, err
-			}
-			return truthy(right), nil
-		}
-		left, err := c.evalExpr(env, n.X)
-		if err != nil {
-			return nil, err
-		}
-		right, err := c.evalExpr(env, n.Y)
-		if err != nil {
-			return nil, err
-		}
-		return evalBinary(n.Op, left, right)
-	case *ast.CallExpr:
-		args := make([]any, 0, len(n.Args))
-		for _, a := range n.Args {
-			v, err := c.evalExpr(env, a)
-			if err != nil {
-				return nil, err
-			}
-			args = append(args, v)
-		}
-		// client.SendMessage(...) y cualquier método de un objeto evaluado.
-		if sel, ok := n.Fun.(*ast.SelectorExpr); ok {
-			obj, err := c.evalExpr(env, sel.X)
-			if err != nil {
-				return nil, err
-			}
-			method, err := evalLookup(obj, sel.Sel.Name)
-			if err != nil {
-				return nil, err
-			}
-			fn, ok := method.(evalFn)
-			if !ok {
-				return nil, fmt.Errorf("eval: .%s no es una función", sel.Sel.Name)
-			}
-			return fn.fn(args)
-		}
-		id, ok := n.Fun.(*ast.Ident)
-		if !ok {
-			return nil, errors.New("eval: solo se llaman funciones conocidas, como texto(\"hola\")")
-		}
-		if v, ok := env[id.Name]; ok {
-			if fn, ok := v.(evalFn); ok {
-				return fn.fn(args)
-			}
-		}
-		fn, ok := c.evalBuiltins()[id.Name]
-		if !ok {
-			return nil, fmt.Errorf("eval: función desconocida %q", id.Name)
-		}
-		return fn(args)
-	}
-	return nil, errors.New("eval: expresión no soportada")
-}
-
-func evalBinary(op token.Token, a, b any) (any, error) {
-	switch op {
-	case token.ADD:
-		if _, ok := a.(string); ok {
-			return formatValue(a) + formatValue(b), nil
-		}
-		if _, ok := b.(string); ok {
-			return formatValue(a) + formatValue(b), nil
-		}
-	case token.EQL:
-		return equalValues(a, b), nil
-	case token.NEQ:
-		return !equalValues(a, b), nil
-	}
-
-	fa, oka := toNumber(a)
-	fb, okb := toNumber(b)
-	if !oka || !okb {
-		return nil, fmt.Errorf("eval: la operación %s necesita números", op)
-	}
-	switch op {
-	case token.ADD:
-		return fa + fb, nil
-	case token.SUB:
-		return fa - fb, nil
-	case token.MUL:
-		return fa * fb, nil
-	case token.QUO:
-		if fb == 0 {
-			return nil, errors.New("eval: división por cero")
-		}
-		return fa / fb, nil
-	case token.REM:
-		if fb == 0 {
-			return nil, errors.New("eval: división por cero")
-		}
-		return math.Mod(fa, fb), nil
-	case token.LSS:
-		return fa < fb, nil
-	case token.LEQ:
-		return fa <= fb, nil
-	case token.GTR:
-		return fa > fb, nil
-	case token.GEQ:
-		return fa >= fb, nil
-	}
-	return nil, fmt.Errorf("eval: operador no soportado %s", op)
-}
-
-func toNumber(v any) (float64, bool) {
-	switch x := v.(type) {
-	case float64:
-		return x, true
-	case int:
-		return float64(x), true
-	case int64:
-		return float64(x), true
+	switch data := v.Export().(type) {
 	case string:
-		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
-		return f, err == nil
-	}
-	return 0, false
-}
-
-func truthy(v any) bool {
-	switch x := v.(type) {
-	case nil:
-		return false
-	case bool:
-		return x
-	case string:
-		return x != ""
-	}
-	if f, ok := toNumber(v); ok {
-		return f != 0
-	}
-	return true
-}
-
-func equalValues(a, b any) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	if fa, ok := toNumber(a); ok {
-		if fb, ok := toNumber(b); ok {
-			return fa == fb
-		}
-	}
-	return formatValue(a) == formatValue(b)
-}
-
-func formatValue(v any) string {
-	switch x := v.(type) {
-	case nil:
-		return "nil"
-	case evalFn:
-		return "función " + x.name
-	case evalMessage:
-		parts := make([]string, 0, len(x.fields))
-		for k, val := range x.fields {
-			parts = append(parts, k+": "+formatValue(val))
-		}
-		sort.Strings(parts)
-		return firstText(x.kind, "Message") + "{" + strings.Join(parts, ", ") + "}"
+		c.reply(data)
+		return nil
 	case map[string]any:
-		keys := make([]string, 0, len(x))
-		for k := range x {
-			keys = append(keys, k)
+		caption := evalString(data["caption"])
+		if _, ok := data["react"]; ok {
+			return c.react(evalString(data["react"]))
 		}
-		sort.Strings(keys)
-		parts := make([]string, 0, len(keys))
-		for _, k := range keys {
-			parts = append(parts, k+": "+formatValue(x[k]))
+		if img, ok := data["image"]; ok {
+			return c.sendImageURL(evalString(img), caption)
 		}
-		return "{" + strings.Join(parts, ", ") + "}"
+		if vid, ok := data["video"]; ok {
+			return c.sendVideoURL(evalString(vid), caption)
+		}
+		if text := firstText(evalString(data["text"]), evalString(data["conversation"])); text != "" {
+			c.reply(text)
+			return nil
+		}
+		return errors.New("sendMessage: usa {text: …}, {image: url, caption: …}, {video: url, caption: …} o {react: \"🔥\"}")
+	}
+	c.reply(rt.format(v))
+	return nil
+}
+
+// evalString saca texto de un valor de JavaScript ya exportado.
+func evalString(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
 	case string:
 		return x
-	case bool:
-		if x {
-			return "true"
+	case map[string]any:
+		for _, k := range []string{"text", "url", "id", "message", "conversation"} {
+			if t, ok := x[k]; ok {
+				return evalString(t)
+			}
 		}
-		return "false"
-	case float64:
-		return strconv.FormatFloat(x, 'f', -1, 64)
-	case int:
-		return strconv.Itoa(x)
-	case int64:
-		return strconv.FormatInt(x, 10)
 	}
 	return fmt.Sprint(v)
 }
 
-func (c *msgCtx) evalArg(args []any, i int) string {
-	if i < len(args) {
-		return formatValue(args[i])
+// format convierte un valor de JavaScript a texto para el chat.
+func (rt *evalRuntime) format(v goja.Value) string {
+	if v == nil || goja.IsUndefined(v) {
+		return "undefined"
 	}
-	return ""
-}
-
-// evalCleanCode prepara lo que llega de WhatsApp: quita el bloque ``` que
-// envuelve al código y convierte los saltos de línea reales dentro de cadenas
-// "…" en \n, para poder pegar el código tal cual.
-func evalCleanCode(code string) string {
-	code = strings.TrimSpace(code)
-	if strings.HasPrefix(code, "```") {
-		if i := strings.IndexByte(code, '\n'); i >= 0 {
-			code = code[i+1:]
-		} else {
-			code = strings.TrimPrefix(code, "```")
-		}
-		code = strings.TrimSpace(code)
-		code = strings.TrimSuffix(code, "```")
-		code = strings.TrimSpace(code)
+	if goja.IsNull(v) {
+		return "null"
 	}
-	return evalEscapeMultiline(code)
-}
-
-// evalEscapeMultiline escapa los saltos de línea y tabuladores que quedaron
-// dentro de una cadena entre comillas dobles. Respeta los backticks (cadenas
-// crudas, que ya admiten varias líneas) y los comentarios.
-func evalEscapeMultiline(code string) string {
-	var b strings.Builder
-	b.Grow(len(code))
-	inStr := false
-	for i := 0; i < len(code); i++ {
-		ch := code[i]
-		switch {
-		case !inStr && ch == '/' && i+1 < len(code) && code[i+1] == '/':
-			j := strings.IndexByte(code[i:], '\n')
-			if j < 0 {
-				b.WriteString(code[i:])
-				return b.String()
-			}
-			b.WriteString(code[i : i+j])
-			i += j - 1
-		case !inStr && ch == '"':
-			inStr = true
-			b.WriteByte(ch)
-		case inStr && ch == '\\' && i+1 < len(code):
-			b.WriteByte(ch)
-			i++
-			b.WriteByte(code[i])
-		case inStr && ch == '"':
-			inStr = false
-			b.WriteByte(ch)
-		case inStr && ch == '\n':
-			b.WriteString("\\n")
-		case inStr && ch == '\r':
-		case inStr && ch == '\t':
-			b.WriteString("\\t")
-		case ch == '`':
-			// Las cadenas crudas de Go ya aceptan saltos: se copian tal cual.
-			b.WriteByte(ch)
-		default:
-			b.WriteByte(ch)
+	if s, ok := v.Export().(string); ok {
+		return s
+	}
+	if _, ok := goja.AssertFunction(v); ok {
+		return "[function]"
+	}
+	// Errores de JavaScript: mensaje y stack, que es lo que se quiere ver.
+	if obj, ok := v.(*goja.Object); ok {
+		msg, stack := obj.Get("message"), obj.Get("stack")
+		if msg != nil && !goja.IsUndefined(msg) && stack != nil && !goja.IsUndefined(stack) {
+			return clampText(msg.String()+"\n"+stack.String(), evalMaxText)
 		}
 	}
-	return b.String()
-}
-
-// evalEnv son las variables que ve el programa de .eval.
-func (c *msgCtx) evalEnv() map[string]any {
-	return map[string]any{
-		"chat":    c.chat.String(),
-		"autor":   c.sender.String(),
-		"version": botVersion,
-		"ahora":   float64(time.Now().Unix()),
-		"ctx":     "ctx",
-		"m":       map[string]any{"Info": map[string]any{"Chat": c.chat.String(), "Sender": c.sender.String()}},
-		"client":  c.evalClient(),
-		"proto":   c.evalProto(),
-		"waProto": c.evalWAMessageTypes(),
-		"wa":      c.evalWAMessageTypes(),
-		"console": map[string]any{"log": c.evalConsoleLog()},
-	}
-}
-
-// evalFn es un método o función que .eval puede llamar.
-type evalFn struct {
-	name string
-	fn   func([]any) (any, error)
-}
-
-// evalMessage es un &waProto.Message{...} sin convertir todavía a whatsmeow.
-type evalMessage struct {
-	kind   string
-	fields map[string]any
-}
-
-// evalLookup resuelve un campo o método sobre un objeto de .eval.
-func evalLookup(obj any, key string) (any, error) {
-	switch o := obj.(type) {
-	case map[string]any:
-		if v, ok := o[key]; ok {
-			return v, nil
+	if fn, ok := goja.AssertFunction(rt.vm.Get("__fmt")); ok {
+		if out, err := fn(goja.Undefined(), v); err == nil {
+			return out.String()
 		}
-		return nil, fmt.Errorf("eval: %q no existe", key)
-	case evalMessage:
-		if v, ok := o.fields[key]; ok {
-			return v, nil
-		}
-		return nil, fmt.Errorf("eval: el mensaje no tiene el campo %q", key)
 	}
-	return nil, fmt.Errorf("eval: no puedo leer .%s de %s", key, formatValue(obj))
+	return v.String()
 }
 
-// evalClient imita lo justo de *whatsmeow.Client para mandar mensajes tal como
-// se hace en Go, sin abrir nada más del cliente.
-func (c *msgCtx) evalClient() map[string]any {
-	return map[string]any{
-		"SendMessage": evalFn{name: "SendMessage", fn: c.evalSendMessage},
-		"IsConnected": evalFn{name: "IsConnected", fn: func([]any) (any, error) {
-			return c.client.IsConnected(), nil
-		}},
+// evalErrorText deja el error de JavaScript con su stack.
+func evalErrorText(err error) string {
+	if ex, ok := err.(*goja.Exception); ok {
+		return ex.String()
 	}
-}
-
-// evalSendMessage acepta client.SendMessage(ctx, m.Info.Chat, &waProto.Message{…})
-// o client.SendMessage(&waProto.Message{…}) y lo manda al chat actual.
-func (c *msgCtx) evalSendMessage(args []any) (any, error) {
-	if len(args) == 0 {
-		return nil, errors.New("SendMessage: falta el mensaje")
-	}
-	text, err := evalMessageText(args[len(args)-1])
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(text) == "" {
-		return nil, errors.New("SendMessage: el texto está vacío")
-	}
-	resp, err := c.client.SendMessage(context.Background(), c.chat, &waE2E.Message{Conversation: proto.String(text)})
-	if err != nil {
-		return nil, err
-	}
-	return string(resp.ID), nil
-}
-
-// evalMessageText saca el texto de un mensaje escrito como en Go.
-func evalMessageText(v any) (string, error) {
-	switch m := v.(type) {
-	case string:
-		return m, nil
-	case evalMessage:
-		if t, ok := m.fields["Conversation"]; ok {
-			return formatValue(t), nil
-		}
-		if ext, ok := m.fields["ExtendedTextMessage"]; ok {
-			if em, ok := ext.(evalMessage); ok {
-				if t, ok := em.fields["Text"]; ok {
-					return formatValue(t), nil
-				}
-			}
-		}
-		return "", errors.New("eval: usa Conversation o ExtendedTextMessage{Text: …}; para fotos está imagen() y para videos video()")
-	}
-	return formatValue(v), nil
-}
-
-// evalProto imita proto.String/Bool/Int: en .eval el valor ya es el valor.
-func (c *msgCtx) evalProto() map[string]any {
-	mismo := func(a []any) (any, error) {
-		if len(a) == 0 {
-			return "", nil
-		}
-		return a[0], nil
-	}
-	return map[string]any{
-		"String": evalFn{name: "String", fn: mismo},
-		"Bool":   evalFn{name: "Bool", fn: mismo},
-		"Int":    evalFn{name: "Int", fn: mismo},
-		"Int64":  evalFn{name: "Int64", fn: mismo},
-	}
-}
-
-// evalWAMessageTypes hace que waProto.Message y wa.Message existan como nombre.
-func (c *msgCtx) evalWAMessageTypes() map[string]any {
-	return map[string]any{
-		"Message": evalFn{name: "Message", fn: func([]any) (any, error) {
-			return nil, errors.New("eval: escribe &waProto.Message{Conversation: proto.String(\"…\")}")
-		}},
-	}
-}
-
-// evalConsoleLog permite console.log(…) como en JavaScript.
-func (c *msgCtx) evalConsoleLog() evalFn {
-	return evalFn{name: "log", fn: func(a []any) (any, error) {
-		parts := make([]string, 0, len(a))
-		for i := range a {
-			parts = append(parts, c.evalArg(a, i))
-		}
-		if text := strings.Join(parts, " "); strings.TrimSpace(text) != "" {
-			c.reply(text)
-		}
-		return nil, nil
-	}}
-}
-
-// evalBuiltins son las únicas funciones disponibles en .eval. Todo lo demás
-// (leer archivos, lanzar procesos, importar paquetes) queda fuera a propósito.
-func (c *msgCtx) evalBuiltins() map[string]func([]any) (any, error) {
-	return map[string]func([]any) (any, error){
-		"texto": func(a []any) (any, error) {
-			c.reply(c.evalArg(a, 0))
-			return nil, nil
-		},
-		"enviar": func(a []any) (any, error) {
-			c.reply(c.evalArg(a, 0))
-			return nil, nil
-		},
-		// codigo("javascript", code) manda un bloque ```javascript …```.
-		"codigo": func(a []any) (any, error) {
-			lang, body := "", c.evalArg(a, 0)
-			if len(a) > 1 {
-				lang, body = c.evalArg(a, 0), c.evalArg(a, 1)
-			}
-			c.reply("```" + lang + "\n" + body + "\n```")
-			return nil, nil
-		},
-		"bloque": func(a []any) (any, error) {
-			c.reply("```\n" + c.evalArg(a, 0) + "\n```")
-			return nil, nil
-		},
-		"responder": func(a []any) (any, error) {
-			c.reply(c.evalArg(a, 0))
-			return nil, nil
-		},
-		"imagen": func(a []any) (any, error) {
-			return nil, c.sendImageURL(c.evalArg(a, 0), c.evalArg(a, 1))
-		},
-		"video": func(a []any) (any, error) {
-			return nil, c.sendVideoURL(c.evalArg(a, 0), c.evalArg(a, 1))
-		},
-		"documento": func(a []any) (any, error) {
-			u := c.evalArg(a, 0)
-			name := c.evalArg(a, 1)
-			if name == "" {
-				name = filepath.Base(strings.Split(u, "?")[0])
-			}
-			data, err := fetchBytes(u, 40<<20)
-			if err != nil {
-				return nil, err
-			}
-			return nil, c.sendDocumentFile(data, name, c.evalArg(a, 2), http.DetectContentType(data))
-		},
-		"sticker": func(a []any) (any, error) {
-			data, err := fetchBytes(c.evalArg(a, 0), 12<<20)
-			if err != nil {
-				return nil, err
-			}
-			img, _, err := image.Decode(bytes.NewReader(data))
-			if err != nil {
-				return nil, errors.New("sticker: la imagen no es PNG, JPEG ni GIF")
-			}
-			webpData, err := makeSticker(img)
-			if err != nil {
-				return nil, err
-			}
-			return nil, c.sendSticker(webpData)
-		},
-		"reaccion": func(a []any) (any, error) {
-			return nil, c.react(c.evalArg(a, 0))
-		},
-		"http": func(a []any) (any, error) {
-			body, err := fetchBytes(c.evalArg(a, 0), 1<<20)
-			if err != nil {
-				return nil, err
-			}
-			return string(body), nil
-		},
-	}
+	return err.Error()
 }
 
 // react pone una reacción al mensaje del dueño que disparó el comando.
