@@ -194,7 +194,7 @@ o separado del comando: `#ping` y `# ping` funcionan igual.
 | `.ping` | Latencia de envío, uptime, versión y estado |
 | `.version` (`.ver`) | Versión, plataforma, uptime y estado de las actualizaciones |
 | `.update` | Con Go: `git pull` y recompila. Sin Go (hosting): baja el binario de la última release y reinicia (solo dueño si hay `OWNER_NUMBER`) |
-| `.eval <código>` | Solo el dueño: expresiones y asignaciones con `texto()`, `imagen()`, `video()`, `sticker()`, `documento()`, `reaccion()` y `http()` (sin bucles, funciones ni imports) |
+| `.eval <código>` | Solo el dueño (sin `OWNER_NUMBER` lo puede usar cualquiera): expresiones y asignaciones con `texto()`, `imagen()`, `video()`, `sticker()`, `documento()`, `reaccion()` y `http()` (sin bucles, funciones ni imports) |
 
 ### Multimedia y utilidades
 

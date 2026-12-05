@@ -88,7 +88,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.10.2"
+	botVersion = "1.10.3"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -975,7 +975,7 @@ func (app *App) initCommands() {
 	add(&command{name: "stop", aliases: []string{"apagar", "detener", "salir"}, usage: ".stop",
 		desc: "Apaga el bot y cierra Termux (pide confirmación y/n en la consola)", cat: "General", ownerOnly: true, run: (*msgCtx).cmdStop})
 	add(&command{name: "eval", aliases: []string{"evaluar", "exec"}, usage: ".eval <código>",
-		desc: "Ejecuta expresiones y manda mensajes (solo el dueño)", cat: "General", ownerOnly: true, run: (*msgCtx).cmdEval})
+		desc: "Ejecuta expresiones y manda mensajes (solo el dueño, o cualquiera si no hay OWNER_NUMBER)", cat: "General", ownerOnly: true, run: (*msgCtx).cmdEval})
 
 	// Stickers y utilidades
 	add(&command{name: "sticker", aliases: []string{"s", "stiker"}, usage: ".sticker (responde a una imagen o video)",
@@ -3744,10 +3744,10 @@ func (c *msgCtx) cmdToImg() {
 // funciones para mandar mensajes. No acepta bucles, funciones ni imports: solo
 // lo necesario para probar tipos de mensaje desde el chat.
 func (c *msgCtx) cmdEval() {
-	// Doble candado: sin OWNER_NUMBER el despachador deja pasar ownerOnly a
-	// cualquiera, y aquí eso sería ejecutar mensajes en nombre del bot.
-	if owner == "" || !isOwnerJID(c.sender) {
-		c.reply("⛔ Define *OWNER_NUMBER* para usar " + string(prefixes[0]) + "eval.")
+	// Sin OWNER_NUMBER no hay dueño posible: el comando queda abierto, igual
+	// que .update y .stop. Si hay dueño configurado, solo él puede usarlo.
+	if owner != "" && !isOwnerJID(c.sender) {
+		c.reply("⛔ Solo el dueño del bot puede usar " + string(prefixes[0]) + "eval.")
 		return
 	}
 
