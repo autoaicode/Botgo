@@ -158,6 +158,19 @@ gratuitos donde no se puede instalar nada.
   `go build -o botgo .`. Si ya está en la última versión no hace nada.
 - `.version` (`.ver`) muestra la versión, la plataforma, la última comprobación y si hay una nueva.
 
+### Errores: cada fallo queda en el repositorio
+
+Los fallos reales del bot (comandos que revientan, `panic` de un mensaje) se apuntan siempre en
+`sessions/errores.log`. Si `GITHUB_TOKEN` tiene permiso **Contents: Read and write**, además se
+suben a [`errores/ultimos.md`](https://github.com/autoaicode/Botgo/blob/main/errores/ultimos.md) en
+la rama `main`, con fecha y origen de cada uno, y se quedan los últimos `ERROR_REPORT_MAX` (40).
+Así se pueden revisar y arreglar desde GitHub sin mirar la consola del teléfono.
+
+- Antes de publicar se ocultan los teléfonos y las claves que aparezcan en el mensaje.
+- El mismo error no se repite durante 6 horas, y el archivo se reescribe como mucho cada
+  `ERROR_REPORT_MIN` minutos (10 por defecto).
+- Sin token, o con `ERROR_REPORT=off`, no se toca el repositorio: todo queda en `sessions/errores.log`.
+
 ### Actualizar en Termux
 
 Desde WhatsApp con `.update` (hace `git pull`, recompila y se reinicia solo) o a mano:
@@ -412,7 +425,10 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 | `UPDATE_INTERVAL` | `6`      | Horas entre comprobaciones de versión |
 | `CLEAN_INTERVAL` | `6`        | Horas entre limpiezas de archivos temporales |
 | `CLEAN_AFTER`  | `3`         | Horas que se conserva una descarga temporal |
-| `GITHUB_TOKEN` | —           | Token de solo lectura (permiso **Contents: Read**) para que `.update` y la actualización automática bajen la release si el repo es privado |
+| `ERROR_REPORT` | `on`        | `off` deja los errores solo en `sessions/errores.log` (no los sube al repositorio) |
+| `ERROR_REPORT_MIN` | `10`    | Minutos mínimos entre subidas del reporte de errores |
+| `ERROR_REPORT_MAX` | `40`    | Errores que guarda `errores/ultimos.md` |
+| `GITHUB_TOKEN` | —           | Token del repositorio: **Contents: Read** para `.update` y la actualización automática, y **Contents: Read and write** si quieres que los errores se suban a `errores/ultimos.md` |
 | `YTDLP_PATH`   | `yt-dlp`    | Ruta o nombre del binario de yt-dlp |
 | `YTDLP_COOKIES` | —          | Ruta a un `cookies.txt` (Facebook/TikTok privados) |
 

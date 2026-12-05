@@ -3,6 +3,10 @@ name: Release
 on:
   push:
     branches: [main]
+    # El bot reescribe errores/ultimos.md cuando algo falla: esos commits no
+    # deben volver a publicar la misma release.
+    paths-ignore:
+      - "errores/**"
     tags: ["v*"]
   workflow_dispatch:
 

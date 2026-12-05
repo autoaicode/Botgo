@@ -64,6 +64,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -88,7 +89,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.10.3"
+	botVersion = "1.11.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -258,6 +259,9 @@ func main() {
 
 	// Limpieza periódica de descargas viejas y binarios .new de updates fallidos.
 	go startJanitor()
+
+	// Errores reales al repositorio (solo si hay GITHUB_TOKEN con escritura).
+	go startErrorReporter()
 
 	db, err := sql.Open("sqlite", dsn(dbPath))
 	if err != nil {
@@ -774,6 +778,7 @@ func startWorkers(app *App) {
 					defer func() {
 						if r := recover(); r != nil {
 							fmt.Println("⚠️  Error procesando un mensaje:", r)
+							reportError("mensaje", fmt.Errorf("panic: %v\n%s", r, debug.Stack()))
 						}
 					}()
 					app.handleMessage(evt)
@@ -986,9 +991,7 @@ func (app *App) initCommands() {
 		desc: "Crea un sticker de 512×512 con audio (máx. 25 s): responde a un audio, con o sin imagen", cat: "Multimedia", run: (*msgCtx).cmdAudioSticker})
 	add(&command{name: "setaudiosticker", aliases: []string{"setstikeraudio", "setfigurinhasom"}, usage: ".setaudiosticker <paquete> [autor]",
 		desc: "Configura el paquete y el autor del audio sticker", cat: "Multimedia", run: (*msgCtx).cmdSetAudioSticker})
-	add(&command{name: "audio", aliases: []string{"album", "cancion", "canción", "mp3b", "disco"}, usage: ".audio <texto o enlace>",
-		desc: "Baja un audio (YouTube) y lo envía como sticker animado de 512×512", cat: "Multimedia", run: (*msgCtx).cmdAudio})
-	add(&command{name: "play", aliases: []string{"mp3", "audio", "song", "yt", "ytmp3"}, usage: ".play <texto o enlace>",
+	add(&command{name: "play", aliases: []string{"mp3", "audio", "album", "cancion", "canción", "mp3b", "disco", "song", "yt", "ytmp3"}, usage: ".play <texto o enlace>",
 		desc: "Descarga audio MP3 (YouTube/TikTok/Facebook)", cat: "Descargas", run: (*msgCtx).cmdPlay})
 	add(&command{name: "video", aliases: []string{"mp4", "dl", "ytmp4"}, usage: ".video <enlace> [360|480|720]",
 		desc: "Descarga video MP4 hasta 720p", cat: "Descargas", run: (*msgCtx).cmdVideo})
@@ -1832,18 +1835,6 @@ func notifyOwner(app *App, text string) {
 }
 
 // ─────────────────────────── Comandos: multimedia ───────────────────────────
-
-func (c *msgCtx) cmdAudio() {
-	arg := strings.TrimSpace(c.args)
-	if arg == "" {
-		c.reply("🔊 Uso: *audio <texto o enlace>*")
-		c.reply("Envía un enlace directo a MP3/M4A/OGG/Opus/WAV/FLAC/AAC o texto para buscar en YouTube.")
-		return
-	}
-
-	c.reply("🔄 Buscando audio...")
-	c.downloadMedia(false)
-}
 
 func (c *msgCtx) cmdSticker() {
 	var imgMsg *waE2E.ImageMessage
@@ -3583,6 +3574,252 @@ func startJanitor() {
 	}()
 }
 
+// ──────────────── Errores: registro local y reporte al repositorio ────────────────
+//
+// Cada fallo real se apunta en sessions/errores.log y, si hay GITHUB_TOKEN con
+// permiso Contents: Read and write, además se sube a errores/ultimos.md en la
+// rama main del repositorio. Así las fallas quedan en una página del propio
+// repositorio y se pueden revisar (y arreglar) sin mirar la consola del teléfono.
+
+const errorReportRemote = "errores/ultimos.md"
+
+var (
+	errorReportOn = !updateOff(envOr("ERROR_REPORT", "on"))
+	errorEveryMin = time.Duration(envInt("ERROR_REPORT_MIN", 10)) * time.Minute
+	errorKeep     = envInt("ERROR_REPORT_MAX", 40)
+	errorLocalLog = filepath.Join(sessionDir, "errores.log")
+	errorAPIBase  = "https://api.github.com" // las pruebas lo apuntan a un servidor local
+	errorHTTP     = &http.Client{Timeout: 30 * time.Second}
+	errorSeen     = map[string]time.Time{}
+	errorQueue    []errorEntry
+	errorMu       sync.Mutex
+	errorLastTry  time.Time
+
+	// secretRe oculta claves que vengan dentro de una URL y digitsRe los
+	// números de teléfono, para no publicar datos de nadie en el repositorio.
+	secretRe = regexp.MustCompile(`(?i)((?:token|key|apikey|api_key|secret|password|clave)=)[^&\s"']+`)
+	digitsRe = regexp.MustCompile(`\b\d{9,15}\b`)
+)
+
+// errorEntry es un error ya redactado, listo para el reporte.
+type errorEntry struct {
+	when  time.Time
+	where string
+	text  string
+}
+
+// reportError apunta un fallo: copia local siempre y cola para el repositorio.
+// Los repetidos se agrupan durante 6 horas para no llenar el archivo.
+func reportError(where string, err error) {
+	if err == nil || !errorReportOn {
+		return
+	}
+	text := redactError(err.Error())
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	key := where + "|" + text
+	now := time.Now()
+
+	errorMu.Lock()
+	if t, ok := errorSeen[key]; ok && now.Sub(t) < 6*time.Hour {
+		errorMu.Unlock()
+		return
+	}
+	if len(errorSeen) > 500 {
+		errorSeen = map[string]time.Time{}
+	}
+	errorSeen[key] = now
+	errorQueue = append(errorQueue, errorEntry{when: now, where: where, text: text})
+	if len(errorQueue) > 200 {
+		errorQueue = errorQueue[len(errorQueue)-200:]
+	}
+	errorMu.Unlock()
+
+	appendLocalError(where, text)
+}
+
+// redactError quita claves y teléfonos antes de guardar o publicar el error.
+func redactError(s string) string {
+	if githubToken != "" {
+		s = strings.ReplaceAll(s, githubToken, "***")
+	}
+	s = secretRe.ReplaceAllString(s, "$1***")
+	s = digitsRe.ReplaceAllString(s, "***")
+	return clampText(strings.TrimSpace(s), 600)
+}
+
+// appendLocalError deja el fallo en sessions/errores.log, con o sin token.
+func appendLocalError(where, text string) {
+	f, err := os.OpenFile(errorLocalLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "%s [%s] %s\n", time.Now().UTC().Format(time.RFC3339), where, strings.ReplaceAll(text, "\n", " ⏎ "))
+}
+
+// startErrorReporter sube la cola al repositorio como mucho cada ERROR_REPORT_MIN
+// minutos. Sin GITHUB_TOKEN solo queda la copia local, porque el repositorio es
+// privado y no se puede escribir en él sin permiso.
+func startErrorReporter() {
+	if !errorReportOn || githubToken == "" {
+		return
+	}
+	go func() {
+		for {
+			time.Sleep(time.Minute)
+
+			errorMu.Lock()
+			pending := len(errorQueue)
+			wait := time.Since(errorLastTry) < errorEveryMin
+			if pending > 0 && !wait {
+				errorLastTry = time.Now()
+			}
+			errorMu.Unlock()
+
+			if pending == 0 || wait {
+				continue
+			}
+			if err := syncErrorReport(); err != nil && strings.EqualFold(logLevel, "DEBUG") {
+				fmt.Println("📮 No pude subir los errores al repositorio:", err)
+			}
+		}
+	}()
+}
+
+// syncErrorReport lee errores/ultimos.md, le añade la cola y lo reescribe.
+func syncErrorReport() error {
+	errorMu.Lock()
+	if len(errorQueue) == 0 {
+		errorMu.Unlock()
+		return nil
+	}
+	batch := append([]errorEntry(nil), errorQueue...)
+	errorMu.Unlock()
+
+	sha, prev, err := fetchErrorReport()
+	if err != nil {
+		return err
+	}
+	if err := putErrorReport(mergeErrorReport(prev, batch), sha); err != nil {
+		return err
+	}
+
+	errorMu.Lock()
+	errorQueue = append([]errorEntry(nil), errorQueue[len(batch):]...)
+	errorMu.Unlock()
+	return nil
+}
+
+// fetchErrorReport descarga el archivo actual y su sha (vacío si aún no existe).
+func fetchErrorReport() (string, string, error) {
+	u := errorAPIBase + "/repos/" + githubRepo + "/contents/" + errorReportRemote + "?ref=main"
+	req, err := githubRequest(u)
+	if err != nil {
+		return "", "", err
+	}
+	resp, err := errorHTTP.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return "", "", nil
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return "", "", fmt.Errorf("GITHUB_TOKEN sin permiso para escribir en el repositorio (HTTP %d): dale Contents: Read and write", resp.StatusCode)
+	default:
+		return "", "", fmt.Errorf("GitHub respondió HTTP %d al leer %s", resp.StatusCode, errorReportRemote)
+	}
+
+	var got struct {
+		SHA     string `json:"sha"`
+		Content string `json:"content"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&got); err != nil {
+		return "", "", err
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(got.Content, "\n", ""))
+	if err != nil {
+		return "", "", err
+	}
+	return got.SHA, string(raw), nil
+}
+
+// putErrorReport crea o reemplaza errores/ultimos.md en la rama main.
+func putErrorReport(body, sha string) error {
+	payload := map[string]string{
+		"message": "Registra los errores del bot v" + botVersion,
+		"content": base64.StdEncoding.EncodeToString([]byte(body)),
+		"branch":  "main",
+	}
+	if sha != "" {
+		payload["sha"] = sha
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequest(http.MethodPut, errorAPIBase+"/repos/"+githubRepo+"/contents/"+errorReportRemote, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", botName+"/"+botVersion)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+githubToken)
+
+	resp, err := errorHTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("GitHub respondió HTTP %d al guardar %s", resp.StatusCode, errorReportRemote)
+	}
+	return nil
+}
+
+// mergeErrorReport pone las entradas nuevas arriba y conserva las anteriores,
+// con topes de cantidad y de tamaño para que el archivo no crezca sin fin.
+func mergeErrorReport(prev string, batch []errorEntry) string {
+	var old []string
+	for _, ln := range strings.Split(prev, "\n") {
+		if strings.HasPrefix(ln, "- `") {
+			old = append(old, ln)
+		}
+	}
+
+	fresh := make([]string, 0, len(batch))
+	for i := len(batch) - 1; i >= 0; i-- {
+		e := batch[i]
+		fresh = append(fresh, fmt.Sprintf("- `%s` %s · %s",
+			e.when.UTC().Format("2006-01-02 15:04:05"), e.where, strings.ReplaceAll(e.text, "\n", " ⏎ ")))
+	}
+
+	lines := append(fresh, old...)
+	if len(lines) > errorKeep {
+		lines = lines[:errorKeep]
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# Errores de %s v%s\n\n", botName, botVersion)
+	sb.WriteString("Este archivo lo escribe el bot solo: cada línea es un error real, con su fecha y de dónde salió.\n")
+	fmt.Fprintf(&sb, "Guarda los últimos %d y se reescribe como mucho cada %s.\n\n", errorKeep, errorEveryMin)
+	for _, ln := range lines {
+		if sb.Len()+len(ln)+1 > 24<<10 {
+			break
+		}
+		sb.WriteString(ln)
+		sb.WriteString("\n")
+	}
+	return sb.String()
+}
+
 // ─────────────────────────── Comandos: letra ───────────────────────────
 
 // lrclibLyrics busca la letra en LRCLIB (gratis, sin clave y con búsqueda
@@ -4644,6 +4881,7 @@ func (c *msgCtx) needArg(name string) (string, bool) {
 }
 
 func (c *msgCtx) fail(err error) {
+	reportError("comando "+c.cmd, err)
 	c.reply("❌ " + clampText(err.Error(), 800))
 }
 
