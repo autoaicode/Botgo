@@ -89,7 +89,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.12.0"
+	botVersion = "1.12.1"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -3991,20 +3991,20 @@ func (c *msgCtx) cmdEval() {
 		return
 	}
 
-	code := strings.TrimSpace(c.args)
+	code := evalCleanCode(c.args)
 	if code == "" {
 		p := string(prefixes[0])
 		c.reply("Uso: " + c.app.findCommand("eval").usage +
 			"\n\n• " + p + "eval texto(\"hola\")" +
 			"\n• " + p + "eval codigo(\"javascript\", \"const x = 1\")" +
 			"\n• " + p + "eval client.SendMessage(ctx, m.Info.Chat, &waProto.Message{Conversation: proto.String(\"hola\")})" +
-			"\n• " + p + "eval js(\"console.log(2 + 2)\")" +
 			"\n• " + p + "eval imagen(\"https://…/foto.jpg\", \"pie de foto\")" +
 			"\n• " + p + "eval sticker(\"https://…/foto.png\")" +
 			"\n• " + p + "eval documento(\"https://…/archivo.pdf\")" +
 			"\n• " + p + "eval reaccion(\"🔥\")" +
 			"\n• " + p + "eval http(\"https://api…\")" +
-			"\n\nVariables: *chat*, *autor*, *version*, *ahora*, *m*, *client* y *console*.")
+			"\n\nPuedes pegar el código dentro de un bloque ```…``` y escribir cadenas en varias\nlíneas sin escaparlas." +
+			"\nVariables: *chat*, *autor*, *version*, *ahora*, *m*, *client* y *console*.")
 		return
 	}
 
@@ -4382,6 +4382,67 @@ func (c *msgCtx) evalArg(args []any, i int) string {
 	return ""
 }
 
+// evalCleanCode prepara lo que llega de WhatsApp: quita el bloque ``` que
+// envuelve al código y convierte los saltos de línea reales dentro de cadenas
+// "…" en \n, para poder pegar el código tal cual.
+func evalCleanCode(code string) string {
+	code = strings.TrimSpace(code)
+	if strings.HasPrefix(code, "```") {
+		if i := strings.IndexByte(code, '\n'); i >= 0 {
+			code = code[i+1:]
+		} else {
+			code = strings.TrimPrefix(code, "```")
+		}
+		code = strings.TrimSpace(code)
+		code = strings.TrimSuffix(code, "```")
+		code = strings.TrimSpace(code)
+	}
+	return evalEscapeMultiline(code)
+}
+
+// evalEscapeMultiline escapa los saltos de línea y tabuladores que quedaron
+// dentro de una cadena entre comillas dobles. Respeta los backticks (cadenas
+// crudas, que ya admiten varias líneas) y los comentarios.
+func evalEscapeMultiline(code string) string {
+	var b strings.Builder
+	b.Grow(len(code))
+	inStr := false
+	for i := 0; i < len(code); i++ {
+		ch := code[i]
+		switch {
+		case !inStr && ch == '/' && i+1 < len(code) && code[i+1] == '/':
+			j := strings.IndexByte(code[i:], '\n')
+			if j < 0 {
+				b.WriteString(code[i:])
+				return b.String()
+			}
+			b.WriteString(code[i : i+j])
+			i += j - 1
+		case !inStr && ch == '"':
+			inStr = true
+			b.WriteByte(ch)
+		case inStr && ch == '\\' && i+1 < len(code):
+			b.WriteByte(ch)
+			i++
+			b.WriteByte(code[i])
+		case inStr && ch == '"':
+			inStr = false
+			b.WriteByte(ch)
+		case inStr && ch == '\n':
+			b.WriteString("\\n")
+		case inStr && ch == '\r':
+		case inStr && ch == '\t':
+			b.WriteString("\\t")
+		case ch == '`':
+			// Las cadenas crudas de Go ya aceptan saltos: se copian tal cual.
+			b.WriteByte(ch)
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
+}
+
 // evalEnv son las variables que ve el programa de .eval.
 func (c *msgCtx) evalEnv() map[string]any {
 	return map[string]any{
@@ -4543,26 +4604,6 @@ func (c *msgCtx) evalBuiltins() map[string]func([]any) (any, error) {
 		"bloque": func(a []any) (any, error) {
 			c.reply("```\n" + c.evalArg(a, 0) + "\n```")
 			return nil, nil
-		},
-		// js(código) lo ejecuta con node si está instalado. Solo el dueño: corre
-		// código de verdad en el teléfono.
-		"js": func(a []any) (any, error) {
-			if owner == "" || !isOwnerJID(c.sender) {
-				return nil, errors.New("js: ejecuta código en el teléfono, así que necesita OWNER_NUMBER y usarse desde el número del dueño")
-			}
-			node, err := exec.LookPath("node")
-			if err != nil {
-				return nil, errors.New("js: falta node; instálalo con pkg install nodejs")
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, node, "-e", c.evalArg(a, 0))
-			var out bytes.Buffer
-			cmd.Stdout, cmd.Stderr = &out, &out
-			if err := cmd.Run(); err != nil {
-				return nil, fmt.Errorf("js: %v\n%s", err, clampText(strings.TrimSpace(out.String()), 1500))
-			}
-			return clampText(strings.TrimSpace(out.String()), 3000), nil
 		},
 		"responder": func(a []any) (any, error) {
 			c.reply(c.evalArg(a, 0))

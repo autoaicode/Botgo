@@ -168,11 +168,11 @@ client.SendMessage(ctx, m.Info.Chat, &waProto.Message{Conversation: proto.String
 - Atajos: `texto("hola")` manda un mensaje normal y `codigo("javascript", code)` manda un bloque
   con ese lenguaje.
 - `console.log(…)` manda el texto igual que `texto(…)`.
-- `js("console.log(2 + 2)")` ejecuta JavaScript de verdad con `node` (hay que instalarlo con
-  `pkg install nodejs`) y devuelve su salida. Por seguridad solo funciona con `OWNER_NUMBER`
-  configurado y usado desde el número del dueño.
-- El JavaScript no se ejecuta dentro del intérprete: no hay `eval` en Go, así que `const`, `=>` o
-  `console.log` de un script real solo se pueden mandar como texto (`codigo`) o correr con `js()`.
+- El JavaScript no se ejecuta dentro del intérprete: no hay `eval` en Go. Un script JS (`const`,
+  `=>`, `console.log`) se manda tal cual con `codigo("javascript", code)`, y `#eval` no lanza
+  `node` ni ningún otro proceso.
+- Se puede pegar el código dentro de un bloque ```…``` (con o sin lenguaje: ```go, ```js…) y
+  escribir las cadenas `"…"` en varias líneas sin escaparlas: los saltos se convierten solos.
 - Sigue sin haber `if`, `for`, `func` ni `import`: se ejecutan expresiones, `x := valor`,
   `var/const x = valor` y llamadas.
 
@@ -225,7 +225,7 @@ o separado del comando: `#ping` y `# ping` funcionan igual.
 | `.ping` | Latencia de envío, uptime, versión y estado |
 | `.version` (`.ver`) | Versión, plataforma, uptime y estado de las actualizaciones |
 | `.update` | Con Go: `git pull` y recompila. Sin Go (hosting): baja el binario de la última release y reinicia (solo dueño si hay `OWNER_NUMBER`) |
-| `.eval <código>` | Solo el dueño (sin `OWNER_NUMBER` lo puede usar cualquiera): expresiones, asignaciones y llamadas sin tope de tamaño. Atajos `texto()`, `enviar()`, `codigo(lenguaje, texto)`, `bloque()`, `imagen()`, `video()`, `sticker()`, `documento()`, `reaccion()`, `http()` y `js()`; también la forma larga `client.SendMessage(ctx, m.Info.Chat, &waProto.Message{Conversation: proto.String("hola")})` y `console.log(…)` |
+| `.eval <código>` | Solo el dueño (sin `OWNER_NUMBER` lo puede usar cualquiera): expresiones, asignaciones y llamadas sin tope de tamaño. Atajos `texto()`, `enviar()`, `codigo(lenguaje, texto)`, `bloque()`, `imagen()`, `video()`, `sticker()`, `documento()`, `reaccion()`, `http()`; también la forma larga `client.SendMessage(ctx, m.Info.Chat, &waProto.Message{Conversation: proto.String("hola")})` y `console.log(…)` |
 
 ### Multimedia y utilidades
 
