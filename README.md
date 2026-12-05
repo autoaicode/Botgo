@@ -158,36 +158,48 @@ gratuitos donde no se puede instalar nada.
   `go build -o botgo .`. Si ya está en la última versión no hace nada.
 - `.version` (`.ver`) muestra la versión, la plataforma, la última comprobación y si hay una nueva.
 
-#### `.eval` en la práctica
+#### `.rich`: mensajes especiales de WhatsApp
 
-`#eval` ejecuta **JavaScript de verdad** con un motor dentro del bot (goja, en Go puro: no lanza
-`node` ni ningún otro proceso) y un puente a WhatsApp, al estilo del eval de los bots de Node:
+`#rich` sin argumentos lista los 13 tipos disponibles y `#rich <número|nombre>` manda uno de
+ejemplo, con el protobuf real de WhatsApp:
 
-```js
-const greet = (name) => {
-  return `¡Hola ${name}!`;
-};
+| # | Nombre | Qué manda |
+|---|--------|-----------|
+| 1 | formatos | negrita, cursiva, tachado, mono, cita y listas en un texto normal |
+| 2 | vista | texto extendido con vista previa propia (título y descripción) |
+| 3 | botones | `ButtonsMessage` con tres respuestas rápidas |
+| 4 | lista | `ListMessage` con secciones y filas |
+| 5 | interactivo | `InteractiveMessage` + `NativeFlow` con botones `quick_reply` |
+| 6 | carrusel | `InteractiveMessage` con varias tarjetas deslizables |
+| 7 | plantilla | `TemplateMessage` con título, contenido, pie y botón |
+| 8 | encuesta | `PollCreationMessage` con tres opciones |
+| 9 | evento | `EventMessage` con fecha, recordatorio e invitados |
+| 10 | airich | `AIRichResponseMessage` con texto, código, tabla y LaTeX |
+| 11 | a2ui | `richResponse` con view models GenAI (A2UI) en JSON |
+| 12 | contacto | `ContactMessage` con la tarjeta vCard del bot |
+| 13 | ubicacion | `LocationMessage` con nombre, dirección y enlace al mapa |
 
-console.log(greet("Mundo")); // manda "¡Hola Mundo!" al chat
-```
+Los tipos AI rich, A2UI y carrusel son los que usa Meta AI: WhatsApp los pinta según su versión
+y el tipo de cuenta, así que en un cliente viejo la burbuja puede no aparecer. El resto
+(formatos, botones, listas, plantilla, encuesta, evento, contacto y ubicación) se comporta como
+un mensaje normal del bot.
 
-- Una expresión suelta devuelve su valor (`#eval 40 + 2` responde `42`) y un objeto se muestra
-  como JSON.
-- `print(…)` y `console.log(…)` mandan el texto al chat (hasta 30 mensajes por ejecución).
-- `conn` (`client` y `sock` son el mismo objeto): `conn.reply(m.chat, "hola")`,
-  `await conn.sendMessage(m.chat, {text: "hola"})`,
-  `{image: "https://…/foto.jpg", caption: "pie"}`, `{video: "https://…/video.mp4", caption: "…"}`,
-  `{react: "🔥"}`.
-- `m` trae `chat`, `sender`, `text`, `cmd`/`command`, `args`, `isGroup` y `pushName`.
-  En grupos también está `groupMetadata` (`id`, `subject`, `topic`, `participants`).
-- `await http(url)` descarga una URL y devuelve el cuerpo como texto; `sleep(ms)` espera.
-  Variables sueltas: `chat`, `sender`, `version`, `now()`.
-- Acepta `await`, `return`, bucles, funciones y clases; el código puede venir dentro de un bloque
-  ```…``` (con o sin lenguaje) y sin tope de tamaño. Tiempo máximo por ejecución: 30 s.
-- No hay `require`, `process`, `import` ni sistema de archivos: el JavaScript solo habla con
-  WhatsApp y con `http()`.
-- Sin `OWNER_NUMBER` lo puede usar cualquiera, igual que `.update` y `.stop`; con dueño
-  configurado, solo él.
+#### `.device`: de qué dispositivo viene el mensaje
+
+`#device` (o `#device` respondiendo a un mensaje) muestra lo que WhatsApp sí expone:
+
+- El **prefijo del ID**, la pista que usan los bots: `3EB0` = WhatsApp Web/Desktop o app
+  vinculada, `BAE5` = móvil, `3A` = iPhone y un ID numérico = cliente con puente de
+  Facebook/Android.
+- El **tipo de cifrado** del chat: sesión Signal 1:1, `Sender Key` de grupo (cifrado de grupo),
+  difusión (una copia 1:1 por destinatario) o canal (sin extremo a extremo).
+- El **modo de direccionamiento**: `PN` (número de teléfono) o `LID` (identidad oculta de las
+  cuentas nuevas), más la identidad alterna si existe.
+- Metadatos: si se envió desde otro dispositivo tuyo (`phash`), tipo de mensaje, media, hora y
+  nombre.
+
+WhatsApp no manda la plataforma en el protocolo, así que el dispositivo es una deducción (el
+prefijo puede fallar en mensajes antiguos, editados o reenviados), no un dato exacto.
 
 ### Errores: cada fallo queda en el repositorio
 
@@ -238,7 +250,8 @@ o separado del comando: `#ping` y `# ping` funcionan igual.
 | `.ping` | Latencia de envío, uptime, versión y estado |
 | `.version` (`.ver`) | Versión, plataforma, uptime y estado de las actualizaciones |
 | `.update` | Con Go: `git pull` y recompila. Sin Go (hosting): baja el binario de la última release y reinicia (solo dueño si hay `OWNER_NUMBER`) |
-| `.eval <código>` | Solo el dueño (sin `OWNER_NUMBER` lo puede usar cualquiera): ejecuta JavaScript con `print`/`console.log`, `conn.reply`, `conn.sendMessage({text, image, video, react})`, `m`, `groupMetadata`, `http(url)` y `await`; no hay `node`, `require` ni archivos |
+| `.rich [1-13|nombre]` | Manda mensajes especiales de WhatsApp: formatos, vista previa, botones, listas, interactivo, carrusel, plantilla, encuesta, evento, AI rich, A2UI, contacto y ubicación |
+| `.device` | Deduce el dispositivo y el tipo de cifrado del mensaje (o del citado) por el prefijo del ID, PN/LID y el cifrado del chat |
 
 ### Multimedia y utilidades
 

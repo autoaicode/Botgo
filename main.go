@@ -70,9 +70,10 @@ import (
 	"time"
 
 	"github.com/KarpelesLab/gowebp"
-	"github.com/dop251/goja"
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waAICommon"
+	"go.mau.fi/whatsmeow/proto/waAICommonDeprecated"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -87,7 +88,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.13.0"
+	botVersion = "1.14.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -977,8 +978,10 @@ func (app *App) initCommands() {
 		desc: "Versión del bot y estado de las actualizaciones", cat: "General", run: (*msgCtx).cmdVersion})
 	add(&command{name: "stop", aliases: []string{"apagar", "detener", "salir"}, usage: ".stop",
 		desc: "Apaga el bot y cierra Termux (pide confirmación y/n en la consola)", cat: "General", ownerOnly: true, run: (*msgCtx).cmdStop})
-	add(&command{name: "eval", aliases: []string{"evaluar", "exec"}, usage: ".eval <código>",
-		desc: "Ejecuta JavaScript con acceso a WhatsApp (solo el dueño, o cualquiera si no hay OWNER_NUMBER)", cat: "General", ownerOnly: true, run: (*msgCtx).cmdEval})
+	add(&command{name: "rich", aliases: []string{"ricos", "a2ui"}, usage: ".rich <1-13 | nombre>",
+		desc: "Manda mensajes especiales de WhatsApp: formatos, botones, listas, carrusel, plantilla, encuesta, evento, AI rich y A2UI", cat: "Utilidades", run: (*msgCtx).cmdRich})
+	add(&command{name: "device", aliases: []string{"dispositivo", "origen"}, usage: ".device (responde a un mensaje)",
+		desc: "Deduce el dispositivo y el tipo de cifrado del mensaje (o del citado)", cat: "Utilidades", run: (*msgCtx).cmdDevice})
 
 	// Stickers y utilidades
 	add(&command{name: "sticker", aliases: []string{"s", "stiker"}, usage: ".sticker (responde a una imagen o video)",
@@ -3973,362 +3976,505 @@ func (c *msgCtx) cmdToImg() {
 	}
 }
 
-// ─────────────────────────── Comandos: eval ───────────────────────────
+// ─────────────────────────── Comandos: rich ───────────────────────────
 
-const (
-	evalTimeout   = 30 * time.Second
-	evalMaxPrints = 30
-	evalMaxText   = 6000
-)
-
-// cmdEval ejecuta JavaScript de verdad: el motor goja corre dentro del propio
-// bot (nada de lanzar node ni otros procesos) con un puente a WhatsApp, al
-// estilo del eval de los bots de Node:
-//
-//	print("hola")
-//	conn.reply(m.chat, "hola")
-//	await conn.sendMessage(m.chat, {text: "hola"})
-//	await conn.sendMessage(m.chat, {image: "https://…/foto.jpg", caption: "pie"})
-//	(await http("https://api…")).slice(0, 200)
-func (c *msgCtx) cmdEval() {
-	// Sin OWNER_NUMBER no hay dueño posible: el comando queda abierto, igual
-	// que .update y .stop. Si hay dueño configurado, solo él puede usarlo.
-	if owner != "" && !isOwnerJID(c.sender) {
-		c.reply("⛔ Solo el dueño del bot puede usar " + string(prefixes[0]) + "eval.")
-		return
-	}
-
-	code := evalStripFence(c.args)
-	if strings.TrimSpace(code) == "" {
-		p := string(prefixes[0])
-		c.reply("Uso: " + c.app.findCommand("eval").usage + " (JavaScript)" +
-			"\n\n• " + p + "eval print(\"hola\")" +
-			"\n• " + p + "eval conn.reply(m.chat, \"hola desde el bot\")" +
-			"\n• " + p + "eval await conn.sendMessage(m.chat, {text: \"hola\"})" +
-			"\n• " + p + "eval await conn.sendMessage(m.chat, {image: \"https://…/foto.jpg\", caption: \"pie\"})" +
-			"\n• " + p + "eval (await http(\"https://api…\")).slice(0, 200)" +
-			"\n• " + p + "eval groupMetadata?.subject ?? \"esto no es un grupo\"" +
-			"\n\nPega el código dentro de un bloque ```…``` si quieres: acepta varias\n" +
-			"líneas, await, bucles y funciones (sin tope de tamaño). Tiempo máximo " +
-			evalTimeout.String() + "." +
-			"\nDisponibles: *print*, *console.log*, *m*, *conn* (reply, sendMessage, react), *http(url)*, *sleep(ms)*, *chat*, *sender*, *version*, *groupMetadata*." +
-			"\nNo hay require, process, ni acceso a archivos: el JavaScript solo puede hablar con WhatsApp y con http().")
-		return
-	}
-
-	c.runEvalJS(code)
+// richDemo es cada mensaje especial de WhatsApp que sabe mandar .rich.
+type richDemo struct {
+	num   int
+	key   string
+	name  string
+	desc  string
+	build func(c *msgCtx) *waE2E.Message
 }
 
-// evalStripFence quita el bloque ``` con el que suele venir el código pegado.
-func evalStripFence(code string) string {
-	code = strings.TrimSpace(code)
-	if !strings.HasPrefix(code, "```") {
-		return code
-	}
-	if i := strings.IndexByte(code, '\n'); i >= 0 {
-		code = code[i+1:]
-	} else {
-		code = strings.TrimPrefix(code, "```")
-	}
-	code = strings.TrimSpace(code)
-	code = strings.TrimSuffix(code, "```")
-	return strings.TrimSpace(code)
+// richDemos es el catálogo de .rich: uno por cada tipo de mensaje "rico" que
+// entiende WhatsApp (formatos, botones, listas, carrusel, plantillas, eventos,
+// AI rich y A2UI). Se elige por número o por nombre.
+var richDemos = []richDemo{
+	{1, "formatos", "Formatos de texto", "negrita, cursiva, tachado, mono, cita y listas", richFormatos},
+	{2, "vista", "Vista previa de enlace", "texto extendido con título y descripción propios", richVistaPrevia},
+	{3, "botones", "Botones clásicos", "ButtonsMessage con 3 respuestas rápidas", richBotones},
+	{4, "lista", "Lista de opciones", "ListMessage con secciones y filas", richLista},
+	{5, "interactivo", "Botones interactivos", "InteractiveMessage + NativeFlow", richInteractivo},
+	{6, "carrusel", "Carrusel de tarjetas", "InteractiveMessage con varias tarjetas", richCarrusel},
+	{7, "plantilla", "Plantilla", "TemplateMessage con título, texto, pie y botón", richPlantilla},
+	{8, "encuesta", "Encuesta", "PollCreationMessage con 3 opciones", richEncuesta},
+	{9, "evento", "Evento", "EventMessage con fecha, recordatorio e invitados", richEvento},
+	{10, "airich", "AI rich", "AIRichResponseMessage con texto, código, tabla y LaTeX", richAIRich},
+	{11, "a2ui", "A2UI / tarjeta AI", "richResponse con view models (GenAI) en JSON", richA2UI},
+	{12, "contacto", "Contacto", "ContactMessage con la tarjeta vCard", richContacto},
+	{13, "ubicacion", "Ubicación", "LocationMessage con nombre, dirección y mapa", richUbicacion},
 }
 
-// evalRuntime es un intérprete de JavaScript por cada .eval.
-type evalRuntime struct {
-	vm     *goja.Runtime
-	ctx    *msgCtx
-	prints int
+func (c *msgCtx) cmdRich() {
+	arg := strings.ToLower(strings.TrimSpace(c.args))
+	if arg == "" || arg == "lista" || arg == "list" || arg == "all" || arg == "help" {
+		c.reply(c.richMenuText())
+		return
+	}
+	var demo *richDemo
+	for i := range richDemos {
+		if strconv.Itoa(richDemos[i].num) == arg || richDemos[i].key == arg || strings.EqualFold(richDemos[i].name, arg) {
+			demo = &richDemos[i]
+			break
+		}
+	}
+	if demo == nil {
+		c.reply(fmt.Sprintf("❓ No existe *rich %s*.\n\n%s", arg, c.richMenuText()))
+		return
+	}
+	c.sendRichMsg(demo.build(c))
 }
 
-func (c *msgCtx) runEvalJS(code string) {
-	rt := &evalRuntime{vm: goja.New(), ctx: c}
-	rt.installGlobals()
-
-	// Primero se prueba el código tal cual: así una expresión suelta devuelve su
-	// valor, como en la consola. Si usa await o return, se envuelve en una
-	// función async (el return devuelve el valor).
-	prog, err := goja.Compile("eval.js", code, false)
-	if err != nil {
-		wrapped, wrappedErr := goja.Compile("eval.js", "(async function(){"+code+"\n})()", false)
-		if wrappedErr != nil {
-			c.reply("❌ Error de sintaxis:\n" + codeBlock(evalErrorText(wrappedErr), 900))
-			return
-		}
-		prog = wrapped
+func (c *msgCtx) richMenuText() string {
+	p := string(prefixes[0])
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "🎨 *Rich* · mensajes especiales de WhatsApp\n\n")
+	for _, d := range richDemos {
+		fmt.Fprintf(&sb, "*%d*. %s — %s\n", d.num, d.name, d.desc)
 	}
-
-	timer := time.AfterFunc(evalTimeout, func() {
-		rt.vm.Interrupt("tiempo agotado (" + evalTimeout.String() + ")")
-	})
-	defer timer.Stop()
-
-	v, err := rt.vm.RunProgram(prog)
-	if err != nil {
-		c.reply("❌ " + codeBlock(evalErrorText(err), 900))
-		return
-	}
-
-	res, err := rt.resolve(v)
-	if err != nil {
-		c.reply("❌ " + codeBlock(err.Error(), 900))
-		return
-	}
-	if res == nil || goja.IsUndefined(res) || goja.IsNull(res) {
-		_ = c.react("✅")
-		return
-	}
-	text := rt.format(res)
-	if strings.TrimSpace(text) == "" {
-		_ = c.react("✅")
-		return
-	}
-	c.sendLongText(text)
+	fmt.Fprintf(&sb, "\nUso: %srich <número|nombre>\n", p)
+	fmt.Fprintf(&sb, "Ejemplo: %srich 1   ·   %srich carrusel\n\n", p, p)
+	sb.WriteString("Los tipos nuevos (AI rich, A2UI, carrusel) los pinta WhatsApp según su versión; si un cliente viejo no los entiende, el mensaje queda sin burbuja o como texto plano.")
+	return sb.String()
 }
 
-// resolve espera la promesa que devuelve el envoltorio async.
-func (rt *evalRuntime) resolve(v goja.Value) (goja.Value, error) {
-	p, ok := v.Export().(*goja.Promise)
-	if !ok {
-		return v, nil
+func (c *msgCtx) sendRichMsg(msg *waE2E.Message) {
+	if msg == nil || !repliableChat(c.chat) {
+		return
 	}
-	switch p.State() {
-	case goja.PromiseStateFulfilled:
-		return p.Result(), nil
-	case goja.PromiseStateRejected:
-		return nil, errors.New(rt.format(p.Result()))
-	}
-	return nil, errors.New("la promesa quedó pendiente: lo único asíncrono disponible es http()")
-}
-
-// installGlobals monta lo que ve el código: print, console, m, conn, http…
-func (rt *evalRuntime) installGlobals() {
-	vm, c := rt.vm, rt.ctx
-
-	show := func(call goja.FunctionCall) goja.Value {
-		parts := make([]string, 0, len(call.Arguments))
-		for _, a := range call.Arguments {
-			parts = append(parts, rt.format(a))
-		}
-		text := strings.Join(parts, " ")
-		if rt.prints < evalMaxPrints && strings.TrimSpace(text) != "" {
-			rt.prints++
-			c.reply(clampText(text, evalMaxText))
-		}
-		return goja.Undefined()
-	}
-	_ = vm.Set("print", show)
-	console := vm.NewObject()
-	for _, name := range []string{"log", "error", "warn", "info", "debug"} {
-		_ = console.Set(name, show)
-	}
-	_ = vm.Set("console", console)
-
-	m := vm.NewObject()
-	_ = m.Set("chat", c.chat.String())
-	_ = m.Set("from", c.chat.String())
-	_ = m.Set("sender", c.sender.String())
-	_ = m.Set("text", c.text)
-	_ = m.Set("command", c.cmd)
-	_ = m.Set("args", strings.Fields(c.args))
-	_ = m.Set("isGroup", c.chat.Server == types.GroupServer)
-	_ = m.Set("pushName", c.info.PushName)
-	_ = m.Set("exp", 0)
-	_ = vm.Set("m", m)
-
-	if c.grp != nil {
-		gm := vm.NewObject()
-		_ = gm.Set("id", c.chat.String())
-		_ = gm.Set("subject", c.grp.Name)
-		_ = gm.Set("topic", c.grp.Topic)
-		parts := make([]any, 0, len(c.grp.Participants))
-		for _, p := range c.grp.Participants {
-			admin := ""
-			if p.IsSuperAdmin {
-				admin = "superadmin"
-			} else if p.IsAdmin {
-				admin = "admin"
-			}
-			parts = append(parts, map[string]any{
-				"id":    p.JID.String(),
-				"name":  p.DisplayName,
-				"admin": admin,
-			})
-		}
-		_ = gm.Set("participants", parts)
-		_ = vm.Set("groupMetadata", gm)
-	}
-
-	_ = vm.Set("chat", c.chat.String())
-	_ = vm.Set("sender", c.sender.String())
-	_ = vm.Set("version", botVersion)
-	_ = vm.Set("now", func(goja.FunctionCall) goja.Value { return vm.ToValue(time.Now().UnixMilli()) })
-	_ = vm.Set("sleep", func(call goja.FunctionCall) goja.Value {
-		ms := call.Argument(0).ToInteger()
-		if ms > 0 && ms <= int64(evalTimeout/time.Millisecond) {
-			time.Sleep(time.Duration(ms) * time.Millisecond)
-		}
-		return goja.Undefined()
-	})
-	_ = vm.Set("http", func(call goja.FunctionCall) goja.Value {
-		body, err := fetchBytes(call.Argument(0).String(), 8<<20)
-		if err != nil {
-			panic(vm.NewTypeError(err.Error()))
-		}
-		return vm.ToValue(string(body))
-	})
-
-	textArg := func(call goja.FunctionCall) string {
-		if len(call.Arguments) == 0 {
-			return ""
-		}
-		return rt.format(call.Arguments[len(call.Arguments)-1])
-	}
-	sendText := func(call goja.FunctionCall) goja.Value {
-		if text := textArg(call); strings.TrimSpace(text) != "" {
-			c.reply(clampText(text, evalMaxText))
-		}
-		return goja.Undefined()
-	}
-
-	conn := vm.NewObject()
-	_ = conn.Set("reply", sendText)
-	_ = conn.Set("sendText", sendText)
-	_ = conn.Set("sendMessage", func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) == 0 {
-			panic(vm.NewTypeError("sendMessage: falta el contenido"))
-		}
-		if err := rt.sendContent(call.Arguments[len(call.Arguments)-1]); err != nil {
-			panic(vm.NewTypeError(err.Error()))
-		}
-		return goja.Undefined()
-	})
-	_ = conn.Set("react", func(call goja.FunctionCall) goja.Value {
-		if err := c.react(textArg(call)); err != nil {
-			panic(vm.NewTypeError(err.Error()))
-		}
-		return goja.Undefined()
-	})
-	_ = vm.Set("conn", conn)
-	_ = vm.Set("client", conn)
-	_ = vm.Set("sock", conn)
-
-	// Atajos y el formateador que usa el bot para enseñar resultados.
-	if _, err := vm.RunString(`
-		globalThis.texto = function (t) { return conn.reply(m.chat, String(t)) };
-		globalThis.codigo = function (lang, body) {
-			if (body === undefined) { body = lang; lang = "" }
-			return conn.reply(m.chat, "\u0060\u0060\u0060" + lang + "\n" + String(body) + "\n\u0060\u0060\u0060")
-		};
-		globalThis.__fmt = function (v) {
-			try { return JSON.stringify(v, null, 2) } catch (e) { return String(v) }
-		};
-	`); err != nil {
-		c.reply("❌ no pude preparar el intérprete: " + err.Error())
+	c.delayOnce()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := c.client.SendMessage(ctx, c.chat, msg); err != nil {
+		c.reply("❌ No pude enviar el mensaje rich: " + err.Error())
 	}
 }
 
-// sendContent entiende lo que se le pasa a conn.sendMessage: texto suelto o
-// un objeto {text}, {image, caption}, {video, caption} o {react}.
-func (rt *evalRuntime) sendContent(v goja.Value) error {
-	c := rt.ctx
-	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
-		return errors.New("sendMessage: falta el contenido")
+func richFormatos(c *msgCtx) *waE2E.Message {
+	text := strings.Join([]string{
+		"🎨 *Formatos especiales de WhatsApp*",
+		"",
+		"*negrita*   _cursiva_   ~tachado~   ```monoespaciado```",
+		"> cita con barra lateral",
+		"• viñeta simple",
+		"1. lista numerada",
+		"`código en línea`",
+		"",
+		"Combinado: *negrita con _cursiva_ dentro*",
+		"",
+		"Todo esto es texto normal: WhatsApp lo pinta con su propio formato.",
+	}, "\n")
+	return &waE2E.Message{Conversation: proto.String(text)}
+}
+
+func richVistaPrevia(c *msgCtx) *waE2E.Message {
+	link := "https://github.com/autoaicode/Botgo"
+	text := "🔗 *Vista previa de enlace*\n\nEn vez de dejar que WhatsApp busque la web, aquí van el título y la descripción elegidos:\n" + link
+	return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+		Text:        proto.String(text),
+		MatchedText: proto.String(link),
+		Title:       proto.String("BotGo · bot de WhatsApp en Go"),
+		Description: proto.String("Un solo main.go, sesión SQLite y actualizaciones automáticas."),
+	}}
+}
+
+func richBotones(c *msgCtx) *waE2E.Message {
+	btn := func(id, text string) *waE2E.ButtonsMessage_Button {
+		return &waE2E.ButtonsMessage_Button{
+			ButtonID:   proto.String(id),
+			ButtonText: &waE2E.ButtonsMessage_Button_ButtonText{DisplayText: proto.String(text)},
+			Type:       waE2E.ButtonsMessage_Button_RESPONSE.Enum(),
+		}
 	}
-	switch data := v.Export().(type) {
-	case string:
-		c.reply(data)
+	return &waE2E.Message{ButtonsMessage: &waE2E.ButtonsMessage{
+		Header:      &waE2E.ButtonsMessage_Text{Text: "🎛️ Botones clásicos"},
+		ContentText: proto.String("Pulsa uno de los botones de abajo. Al tocarlo, WhatsApp manda la respuesta al chat."),
+		FooterText:  proto.String("BotGo · rich 3"),
+		Buttons:     []*waE2E.ButtonsMessage_Button{btn("rich-btn-1", "Opción A"), btn("rich-btn-2", "Opción B"), btn("rich-btn-3", "Opción C")},
+		HeaderType:  waE2E.ButtonsMessage_TEXT.Enum(),
+	}}
+}
+
+func richLista(c *msgCtx) *waE2E.Message {
+	row := func(id, title, desc string) *waE2E.ListMessage_Row {
+		return &waE2E.ListMessage_Row{
+			Title:       proto.String(title),
+			Description: proto.String(desc),
+			RowID:       proto.String(id),
+		}
+	}
+	return &waE2E.Message{ListMessage: &waE2E.ListMessage{
+		Title:       proto.String("📋 Lista de opciones"),
+		Description: proto.String("Un menú desplegable con dos secciones y cuatro filas."),
+		ButtonText:  proto.String("Ver opciones"),
+		ListType:    waE2E.ListMessage_SINGLE_SELECT.Enum(),
+		Sections: []*waE2E.ListMessage_Section{
+			{Title: proto.String("Sección uno"), Rows: []*waE2E.ListMessage_Row{
+				row("rich-row-1", "Primera fila", "Descripción de la primera"),
+				row("rich-row-2", "Segunda fila", "Descripción de la segunda"),
+			}},
+			{Title: proto.String("Sección dos"), Rows: []*waE2E.ListMessage_Row{
+				row("rich-row-3", "Tercera fila", "Descripción de la tercera"),
+				row("rich-row-4", "Cuarta fila", "Descripción de la cuarta"),
+			}},
+		},
+		FooterText: proto.String("BotGo · rich 4"),
+	}}
+}
+
+// richQuickReply arma un botón de NativeFlow que responde con un id.
+func richQuickReply(text, id string) *waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton {
+	params, _ := json.Marshal(map[string]string{"display_text": text, "id": id})
+	return &waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
+		Name:             proto.String("quick_reply"),
+		ButtonParamsJSON: proto.String(string(params)),
+	}
+}
+
+func richInteractivo(c *msgCtx) *waE2E.Message {
+	return &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{
+		Header: &waE2E.InteractiveMessage_Header{
+			Title:    proto.String("🧩 Botones interactivos"),
+			Subtitle: proto.String("NativeFlow"),
+		},
+		Body:   &waE2E.InteractiveMessage_Body{Text: proto.String("Este es el formato moderno de WhatsApp: botones que devuelven un id y que el bot puede leer.")},
+		Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String("BotGo · rich 5")},
+		InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
+			NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+				Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
+					richQuickReply("Sí", "rich-si"),
+					richQuickReply("No", "rich-no"),
+					richQuickReply("Ver más", "rich-mas"),
+				},
+				MessageVersion: proto.Int32(1),
+			},
+		},
+	}}
+}
+
+func richCarrusel(c *msgCtx) *waE2E.Message {
+	card := func(title, text, id string) *waE2E.InteractiveMessage {
+		return &waE2E.InteractiveMessage{
+			Header: &waE2E.InteractiveMessage_Header{
+				Title:    proto.String(title),
+				Subtitle: proto.String("Tarjeta"),
+			},
+			Body:   &waE2E.InteractiveMessage_Body{Text: proto.String(text)},
+			Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String(title)},
+			InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
+				NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+					Buttons:        []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{richQuickReply("Abrir", id)},
+					MessageVersion: proto.Int32(1),
+				},
+			},
+		}
+	}
+	return &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{
+		InteractiveMessage: &waE2E.InteractiveMessage_CarouselMessage_{
+			CarouselMessage: &waE2E.InteractiveMessage_CarouselMessage{
+				Cards: []*waE2E.InteractiveMessage{
+					card("Tarjeta 1", "Se desliza en horizontal.", "rich-card-1"),
+					card("Tarjeta 2", "Cada tarjeta puede tener su propio botón.", "rich-card-2"),
+					card("Tarjeta 3", "Hasta diez tarjetas por carrusel.", "rich-card-3"),
+				},
+				MessageVersion:   proto.Int32(1),
+				CarouselCardType: waE2E.InteractiveMessage_CarouselMessage_HSCROLL_CARDS.Enum(),
+			},
+		},
+	}}
+}
+
+func richPlantilla(c *msgCtx) *waE2E.Message {
+	hsm := func(text string) *waE2E.HighlyStructuredMessage {
+		return &waE2E.HighlyStructuredMessage{
+			Namespace:       proto.String("botgo"),
+			ElementName:     proto.String("rich"),
+			Params:          []string{text},
+			FallbackLg:      proto.String("es"),
+			FallbackLc:      proto.String("ES"),
+			DeterministicLg: proto.String("es"),
+			DeterministicLc: proto.String("ES"),
+		}
+	}
+	title := &waE2E.TemplateMessage_FourRowTemplate_HighlyStructuredMessage{HighlyStructuredMessage: hsm("📄 Plantilla")}
+	button := &waE2E.TemplateButton{
+		Index: proto.Uint32(0),
+		Button: &waE2E.TemplateButton_QuickReplyButton_{
+			QuickReplyButton: &waE2E.TemplateButton_QuickReplyButton{
+				DisplayText: hsm("Responder"),
+				ID:          proto.String("rich-tpl-1"),
+			},
+		},
+	}
+	return &waE2E.Message{TemplateMessage: &waE2E.TemplateMessage{
+		Format: &waE2E.TemplateMessage_FourRowTemplate_{
+			FourRowTemplate: &waE2E.TemplateMessage_FourRowTemplate{
+				Title:   title,
+				Content: hsm("Plantilla con título, contenido y pie, más un botón de respuesta rápida."),
+				Footer:  hsm("BotGo · rich 7"),
+				Buttons: []*waE2E.TemplateButton{button},
+			},
+		},
+		TemplateID: proto.String("botgo-rich"),
+	}}
+}
+
+func richEncuesta(c *msgCtx) *waE2E.Message {
+	return c.client.BuildPollCreation("¿Qué tipo de mensaje te gustó más?", []string{"Botones", "Carrusel", "AI rich"}, 1)
+}
+
+func richEvento(c *msgCtx) *waE2E.Message {
+	start := time.Now().Add(24 * time.Hour).Truncate(time.Hour)
+	end := start.Add(time.Hour)
+	return &waE2E.Message{EventMessage: &waE2E.EventMessage{
+		Name:               proto.String("Reunión de prueba"),
+		Description:        proto.String("Evento creado con #rich 9. WhatsApp lo muestra con fecha, recordatorio y botón de asistir."),
+		StartTime:          proto.Int64(start.UnixMilli()),
+		EndTime:            proto.Int64(end.UnixMilli()),
+		ExtraGuestsAllowed: proto.Bool(true),
+		HasReminder:        proto.Bool(true),
+		ReminderOffsetSec:  proto.Int64(600),
+		IsCanceled:         proto.Bool(false),
+	}}
+}
+
+func richAIRich(c *msgCtx) *waE2E.Message {
+	text := &waAICommonDeprecated.AIRichResponseSubMessage{
+		MessageType: waAICommonDeprecated.AIRichResponseSubMessageType_AI_RICH_RESPONSE_TEXT.Enum(),
+		MessageText: proto.String("**AI rich** es el formato de las respuestas de Meta AI: texto, código, tablas y fórmulas en una sola burbuja."),
+	}
+	code := &waAICommonDeprecated.AIRichResponseSubMessage{
+		MessageType: waAICommonDeprecated.AIRichResponseSubMessageType_AI_RICH_RESPONSE_CODE.Enum(),
+		CodeMetadata: &waAICommonDeprecated.AIRichResponseCodeMetadata{
+			CodeLanguage: proto.String("go"),
+			CodeBlocks: []*waAICommonDeprecated.AIRichResponseCodeMetadata_AIRichResponseCodeBlock{
+				{HighlightType: waAICommonDeprecated.AIRichResponseCodeMetadata_AI_RICH_RESPONSE_CODE_HIGHLIGHT_KEYWORD.Enum(), CodeContent: proto.String("func main() {")},
+				{HighlightType: waAICommonDeprecated.AIRichResponseCodeMetadata_AI_RICH_RESPONSE_CODE_HIGHLIGHT_DEFAULT.Enum(), CodeContent: proto.String("\tfmt.Println(\"hola\")")},
+				{HighlightType: waAICommonDeprecated.AIRichResponseCodeMetadata_AI_RICH_RESPONSE_CODE_HIGHLIGHT_KEYWORD.Enum(), CodeContent: proto.String("}")},
+			},
+		},
+	}
+	table := &waAICommonDeprecated.AIRichResponseSubMessage{
+		MessageType: waAICommonDeprecated.AIRichResponseSubMessageType_AI_RICH_RESPONSE_TABLE.Enum(),
+		TableMetadata: &waAICommonDeprecated.AIRichResponseTableMetadata{
+			Title: proto.String("Tipos"),
+			Rows: []*waAICommonDeprecated.AIRichResponseTableMetadata_AIRichResponseTableRow{
+				{Items: []string{"Tipo", "Soporte"}, IsHeading: proto.Bool(true)},
+				{Items: []string{"Texto", "Sí"}},
+				{Items: []string{"Tabla", "Sí"}},
+			},
+		},
+	}
+	latex := &waAICommonDeprecated.AIRichResponseSubMessage{
+		MessageType: waAICommonDeprecated.AIRichResponseSubMessageType_AI_RICH_RESPONSE_LATEX.Enum(),
+		LatexMetadata: &waAICommonDeprecated.AIRichResponseLatexMetadata{
+			Text: proto.String("E = mc²"),
+			Expressions: []*waAICommonDeprecated.AIRichResponseLatexMetadata_AIRichResponseLatexExpression{
+				{LatexExpression: proto.String("E = mc^2")},
+			},
+		},
+	}
+	return &waE2E.Message{RichResponseMessage: &waE2E.AIRichResponseMessage{
+		MessageType: waAICommonDeprecated.AIRichResponseMessageType_AI_RICH_RESPONSE_TYPE_STANDARD.Enum(),
+		Submessages: []*waAICommonDeprecated.AIRichResponseSubMessage{text, code, table, latex},
+	}}
+}
+
+// richA2UI manda el JSON de view models que usa el richResponse de Meta AI
+// (la base del A2UI: la app pinta la tarjeta a partir del JSON, no del texto).
+func richA2UI(c *msgCtx) *waE2E.Message {
+	payload := map[string]any{
+		"response_id": "botgo-a2ui",
+		"sections": []any{
+			map[string]any{"view_model": map[string]any{
+				"__typename": "GenAISingleLayoutViewModel",
+				"primitive": map[string]any{
+					"__typename": "GenAIMarkdownTextUXPrimitive",
+					"text":       "## A2UI\nTarjeta generada con **view models**: el cliente dibuja el contenido desde este JSON.",
+				},
+			}},
+			map[string]any{"view_model": map[string]any{
+				"__typename": "GenAISingleLayoutViewModel",
+				"primitive": map[string]any{
+					"__typename": "GenATableUXPrimitive",
+					"rows": []any{
+						map[string]any{"cells": []string{"Campo", "Valor"}, "is_header": true},
+						map[string]any{"cells": []string{"Tipo", "A2UI / GenAI"}},
+						map[string]any{"cells": []string{"Origen", "#rich 11"}},
+					},
+				},
+			}},
+		},
+	}
+	data, _ := json.Marshal(payload)
+	return &waE2E.Message{RichResponseMessage: &waE2E.AIRichResponseMessage{
+		MessageType:     waAICommonDeprecated.AIRichResponseMessageType_AI_RICH_RESPONSE_TYPE_STANDARD.Enum(),
+		UnifiedResponse: &waAICommon.AIRichResponseUnifiedResponse{Data: data},
+	}}
+}
+
+func richContacto(c *msgCtx) *waE2E.Message {
+	name := botName
+	phone := ""
+	if c.client != nil && c.client.Store != nil && c.client.Store.ID != nil {
+		phone = c.client.Store.ID.User
+	}
+	vcard := strings.Join([]string{
+		"BEGIN:VCARD",
+		"VERSION:3.0",
+		"FN:" + name,
+		"ORG:" + name,
+		"TEL;type=CELL;type=VOICE;waid=" + phone + ":+" + phone,
+		"END:VCARD",
+	}, "\n")
+	return &waE2E.Message{ContactMessage: &waE2E.ContactMessage{
+		DisplayName: proto.String(name),
+		Vcard:       proto.String(vcard),
+	}}
+}
+
+func richUbicacion(c *msgCtx) *waE2E.Message {
+	return &waE2E.Message{LocationMessage: &waE2E.LocationMessage{
+		DegreesLatitude:  proto.Float64(4.7110),
+		DegreesLongitude: proto.Float64(-74.0721),
+		Name:             proto.String("Bogotá"),
+		Address:          proto.String("Plaza de Bolívar, Bogotá, Colombia"),
+		URL:              proto.String("https://maps.google.com/?q=4.7110,-74.0721"),
+		IsLive:           proto.Bool(false),
+		Comment:          proto.String("Ubicación enviada con #rich 13"),
+	}}
+}
+
+// ─────────────────────────── Comandos: device ───────────────────────────
+
+// cmdDevice cuenta de qué dispositivo viene el mensaje (o el citado) con lo
+// único que expone WhatsApp: el prefijo del ID, el modo de direccionamiento
+// (PN/LID), el tipo de cifrado del chat y los metadatos del mensaje.
+func (c *msgCtx) cmdDevice() {
+	if c.evt == nil || c.evt.Message == nil {
+		c.reply("No tengo el mensaje a mano para analizarlo.")
+		return
+	}
+	info := c.info
+	msgID := string(info.ID)
+	quoted := false
+	ci := quotedContext(c.evt.Message)
+	if ci != nil && ci.GetStanzaID() != "" {
+		msgID = ci.GetStanzaID()
+		quoted = true
+	}
+
+	device, prefix := deviceFromMessageID(msgID)
+
+	kind := "Signal 1:1 (sesión cifrada entre tu dispositivo y el suyo)"
+	switch {
+	case strings.HasSuffix(info.Chat.String(), "@newsletter"):
+		kind = "canal: sin cifrado de extremo a extremo"
+	case strings.HasSuffix(info.Chat.String(), "@broadcast"):
+		kind = "difusión: una copia cifrada 1:1 por destinatario"
+	case info.IsGroup:
+		kind = "Sender Key del grupo (cifrado de grupo, clave repartida entre miembros)"
+	}
+
+	mode := "PN: número de teléfono"
+	if info.AddressingMode == types.AddressingModeLID {
+		mode = "LID: identidad oculta (cuentas nuevas de WhatsApp)"
+	}
+
+	sender := info.Sender.ToNonAD()
+	if quoted && ci != nil && ci.GetParticipant() != "" {
+		sender = types.NewJID(strings.SplitN(strings.TrimPrefix(ci.GetParticipant(), "@"), "@", 2)[0], types.DefaultUserServer)
+	}
+	sendName := sender.User
+	if info.PushName != "" && !quoted {
+		sendName += " (" + info.PushName + ")"
+	}
+
+	var sb strings.Builder
+	sb.WriteString("📱 *Origen del mensaje*\n\n")
+	fmt.Fprintf(&sb, "• De: @%s\n", sendName)
+	fmt.Fprintf(&sb, "• Chat: %s (%s)\n", info.Chat.String(), chatKind(info.Chat.String()))
+	via := "de este mensaje"
+	if quoted {
+		via = "del mensaje citado"
+	}
+	fmt.Fprintf(&sb, "• ID %s: `%s`\n", via, clampText(msgID, 60))
+	fmt.Fprintf(&sb, "• Dispositivo probable: *%s*\n", device)
+	fmt.Fprintf(&sb, "• Cifrado: %s\n", kind)
+	fmt.Fprintf(&sb, "• Dirección: %s\n", mode)
+	if prefix != "" {
+		fmt.Fprintf(&sb, "• Prefijo del ID: `%s`\n", prefix)
+	}
+	if info.SenderAlt.User != "" {
+		fmt.Fprintf(&sb, "• Identidad alterna: %s\n", info.SenderAlt.String())
+	}
+	if info.DeviceSentMeta != nil {
+		fmt.Fprintf(&sb, "• Enviado desde otro dispositivo tuyo: phash `%s`\n", clampText(info.DeviceSentMeta.Phash, 16))
+	}
+	fmt.Fprintf(&sb, "• Tipo: %s", info.Type)
+	if info.MediaType != "" {
+		fmt.Fprintf(&sb, " · media: %s", info.MediaType)
+	}
+	sb.WriteString("\n")
+	fmt.Fprintf(&sb, "• Hora: %s\n", info.Timestamp.Format("2006-01-02 15:04:05"))
+	sb.WriteString("\n")
+	sb.WriteString("WhatsApp no manda la plataforma en el protocolo. Las pistas que usan los bots son el prefijo del ID (3EB0 = Web/Desktop, BAE5 = móvil, 3A = iPhone) y el modo PN/LID; con mensajes reenviados o antiguos puede fallar.")
+	c.reply(sb.String())
+}
+
+// quotedContext saca el ContextInfo del mensaje sin importar su tipo.
+func quotedContext(m *waE2E.Message) *waE2E.ContextInfo {
+	if m == nil {
 		return nil
-	case map[string]any:
-		caption := evalString(data["caption"])
-		if _, ok := data["react"]; ok {
-			return c.react(evalString(data["react"]))
-		}
-		if img, ok := data["image"]; ok {
-			return c.sendImageURL(evalString(img), caption)
-		}
-		if vid, ok := data["video"]; ok {
-			return c.sendVideoURL(evalString(vid), caption)
-		}
-		if text := firstText(evalString(data["text"]), evalString(data["conversation"])); text != "" {
-			c.reply(text)
-			return nil
-		}
-		return errors.New("sendMessage: usa {text: …}, {image: url, caption: …}, {video: url, caption: …} o {react: \"🔥\"}")
 	}
-	c.reply(rt.format(v))
+	for _, ci := range []*waE2E.ContextInfo{
+		m.GetExtendedTextMessage().GetContextInfo(),
+		m.GetImageMessage().GetContextInfo(),
+		m.GetVideoMessage().GetContextInfo(),
+		m.GetAudioMessage().GetContextInfo(),
+		m.GetDocumentMessage().GetContextInfo(),
+		m.GetStickerMessage().GetContextInfo(),
+		m.GetButtonsResponseMessage().GetContextInfo(),
+		m.GetListResponseMessage().GetContextInfo(),
+		m.GetInteractiveResponseMessage().GetContextInfo(),
+	} {
+		if ci != nil {
+			return ci
+		}
+	}
 	return nil
 }
 
-// evalString saca texto de un valor de JavaScript ya exportado.
-func evalString(v any) string {
-	switch x := v.(type) {
-	case nil:
-		return ""
-	case string:
-		return x
-	case map[string]any:
-		for _, k := range []string{"text", "url", "id", "message", "conversation"} {
-			if t, ok := x[k]; ok {
-				return evalString(t)
-			}
-		}
+func chatKind(chat string) string {
+	switch {
+	case strings.HasSuffix(chat, "@g.us"):
+		return "grupo"
+	case strings.HasSuffix(chat, "@newsletter"):
+		return "canal"
+	case strings.HasSuffix(chat, "@broadcast"):
+		return "difusión"
+	case strings.HasSuffix(chat, "@lid"):
+		return "privado (LID)"
+	default:
+		return "privado"
 	}
-	return fmt.Sprint(v)
 }
 
-// format convierte un valor de JavaScript a texto para el chat.
-func (rt *evalRuntime) format(v goja.Value) string {
-	if v == nil || goja.IsUndefined(v) {
-		return "undefined"
+// deviceFromMessageID intenta adivinar la plataforma por el prefijo del ID.
+func deviceFromMessageID(id string) (device, prefix string) {
+	up := strings.ToUpper(strings.TrimSpace(id))
+	switch {
+	case strings.HasPrefix(up, "3EB0"):
+		return "WhatsApp Web / Desktop o app vinculada (3EB0)", "3EB0"
+	case strings.HasPrefix(up, "BAE5"):
+		return "WhatsApp en el móvil (BAE5)", "BAE5"
+	case strings.HasPrefix(up, "3A"):
+		return "iPhone (3A)", "3A"
+	case up != "" && up[0] >= '0' && up[0] <= '9':
+		return "cliente con ID numérico (Android o puente de Facebook)", "numérico"
 	}
-	if goja.IsNull(v) {
-		return "null"
-	}
-	if s, ok := v.Export().(string); ok {
-		return s
-	}
-	if _, ok := goja.AssertFunction(v); ok {
-		return "[function]"
-	}
-	// Errores de JavaScript: mensaje y stack, que es lo que se quiere ver.
-	if obj, ok := v.(*goja.Object); ok {
-		msg, stack := obj.Get("message"), obj.Get("stack")
-		if msg != nil && !goja.IsUndefined(msg) && stack != nil && !goja.IsUndefined(stack) {
-			return clampText(msg.String()+"\n"+stack.String(), evalMaxText)
-		}
-	}
-	if fn, ok := goja.AssertFunction(rt.vm.Get("__fmt")); ok {
-		if out, err := fn(goja.Undefined(), v); err == nil {
-			return out.String()
-		}
-	}
-	return v.String()
-}
-
-// evalErrorText deja el error de JavaScript con su stack.
-func evalErrorText(err error) string {
-	if ex, ok := err.(*goja.Exception); ok {
-		return ex.String()
-	}
-	return err.Error()
-}
-
-// react pone una reacción al mensaje del dueño que disparó el comando.
-func (c *msgCtx) react(emoji string) error {
-	emoji = strings.TrimSpace(emoji)
-	if emoji == "" {
-		return errors.New("reaccion: emoji vacío")
-	}
-	if len(emoji) > 40 {
-		return errors.New("reaccion: emoji demasiado largo")
-	}
-	msg := c.client.BuildReaction(c.chat, c.sender, c.info.ID, emoji)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	_, err := c.client.SendMessage(ctx, c.chat, msg)
-	return err
+	return "sin datos suficientes", ""
 }
 
 // ─────────────────────────── Comandos: utilidades ───────────────────────────
