@@ -88,7 +88,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.10.1"
+	botVersion = "1.10.2"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -5002,6 +5002,18 @@ type fbMediaLink struct {
 	url     string
 }
 
+const (
+	// fbPageTimeout es el tope de una sola página: si Facebook no contesta,
+	// se pasa al siguiente User-Agent en vez de esperar los 90 s de mediaHTTP.
+	fbPageTimeout = 10 * time.Second
+	// fbTotalTimeout limita el scraping entero (página original + /watch +
+	// /embed con varios User-Agent) para que el comando siempre responda.
+	fbTotalTimeout = 30 * time.Second
+)
+
+// fbHTTP es el cliente del scraping de Facebook: timeout corto por petición.
+var fbHTTP = &http.Client{Timeout: fbPageTimeout}
+
 // fbAgents son los User-Agent con los que se prueba la página; Facebook sirve
 // HTML distinto a cada uno y a veces solo uno trae los enlaces del video.
 var fbAgents = []string{
@@ -5010,10 +5022,21 @@ var fbAgents = []string{
 	"facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
 }
 
+// fbErrTimeout cambia los errores de tiempo por un mensaje entendible.
+func fbErrTimeout(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+		return fmt.Errorf("Facebook no respondió en %s", fbPageTimeout)
+	}
+	return err
+}
+
 // fbGetPage descarga una página con el User-Agent indicado y devuelve el
-// estado, la URL final (tras redirecciones) y el HTML.
-func fbGetPage(u, ua string) (int, string, string, error) {
-	req, err := http.NewRequest(http.MethodGet, u, nil)
+// estado, la URL final (tras redirecciones) y el HTML. Respeta el tope propio
+// y el plazo total que traiga ctx.
+func fbGetPage(ctx context.Context, u, ua string) (int, string, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, fbPageTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return 0, "", "", err
 	}
@@ -5021,14 +5044,14 @@ func fbGetPage(u, ua string) (int, string, string, error) {
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 	req.Header.Set("Sec-Fetch-Mode", "navigate")
-	resp, err := mediaHTTP.Do(req)
+	resp, err := fbHTTP.Do(req)
 	if err != nil {
-		return 0, "", "", err
+		return 0, "", "", fbErrTimeout(err)
 	}
 	defer resp.Body.Close()
 	page, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return resp.StatusCode, "", "", err
+		return resp.StatusCode, "", "", fbErrTimeout(err)
 	}
 	return resp.StatusCode, resp.Request.URL.String(), string(page), nil
 }
@@ -5086,10 +5109,19 @@ func facebookDirect(link string) ([]fbMediaLink, string, error) {
 	vistos := map[string]bool{link: true}
 	var title, primerError string
 
+	ctx, cancel := context.WithTimeout(context.Background(), fbTotalTimeout)
+	defer cancel()
+
 	for i := 0; i < len(queue) && i < 12; i++ {
+		if ctx.Err() != nil {
+			if primerError == "" {
+				primerError = fmt.Sprintf("Facebook no respondió en %s", fbTotalTimeout)
+			}
+			break
+		}
 		t := queue[i]
 		for _, ua := range t.agents {
-			status, finalURL, page, err := fbGetPage(t.u, ua)
+			status, finalURL, page, err := fbGetPage(ctx, t.u, ua)
 			if err != nil {
 				if primerError == "" {
 					primerError = err.Error()
