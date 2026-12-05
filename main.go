@@ -89,7 +89,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.11.0"
+	botVersion = "1.12.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -3977,9 +3977,12 @@ func (c *msgCtx) cmdToImg() {
 
 // ─────────────────────────── Comandos: eval ───────────────────────────
 
-// cmdEval ejecuta un programa diminuto de Go (expresiones y asignaciones) con
-// funciones para mandar mensajes. No acepta bucles, funciones ni imports: solo
-// lo necesario para probar tipos de mensaje desde el chat.
+// cmdEval ejecuta un programa diminuto de Go (expresiones, asignaciones y
+// llamadas) con funciones para mandar mensajes. No hay tope de tamaño ni de
+// instrucciones: además de los atajos (texto, imagen, js…) acepta la forma
+// larga de whatsmeow, por ejemplo
+//
+//	client.SendMessage(ctx, m.Info.Chat, &waProto.Message{Conversation: proto.String("hola")})
 func (c *msgCtx) cmdEval() {
 	// Sin OWNER_NUMBER no hay dueño posible: el comando queda abierto, igual
 	// que .update y .stop. Si hay dueño configurado, solo él puede usarlo.
@@ -3993,16 +3996,15 @@ func (c *msgCtx) cmdEval() {
 		p := string(prefixes[0])
 		c.reply("Uso: " + c.app.findCommand("eval").usage +
 			"\n\n• " + p + "eval texto(\"hola\")" +
+			"\n• " + p + "eval codigo(\"javascript\", \"const x = 1\")" +
+			"\n• " + p + "eval client.SendMessage(ctx, m.Info.Chat, &waProto.Message{Conversation: proto.String(\"hola\")})" +
+			"\n• " + p + "eval js(\"console.log(2 + 2)\")" +
 			"\n• " + p + "eval imagen(\"https://…/foto.jpg\", \"pie de foto\")" +
 			"\n• " + p + "eval sticker(\"https://…/foto.png\")" +
 			"\n• " + p + "eval documento(\"https://…/archivo.pdf\")" +
 			"\n• " + p + "eval reaccion(\"🔥\")" +
 			"\n• " + p + "eval http(\"https://api…\")" +
-			"\n\nVariables: *chat*, *autor*, *version* y *ahora*.")
-		return
-	}
-	if len(code) > 4000 {
-		c.reply("❌ El código es muy largo (máximo 4000 caracteres).")
+			"\n\nVariables: *chat*, *autor*, *version*, *ahora*, *m*, *client* y *console*.")
 		return
 	}
 
@@ -4018,13 +4020,7 @@ func (c *msgCtx) cmdEval() {
 		}
 	}
 
-	env := map[string]any{
-		"chat":    c.chat.String(),
-		"autor":   c.sender.String(),
-		"version": botVersion,
-		"ahora":   float64(time.Now().Unix()),
-	}
-	res, err := c.runEvalProgram(body, env)
+	res, err := c.runEvalProgram(body, c.evalEnv())
 	if err != nil {
 		c.reply("❌ " + err.Error())
 		return
@@ -4038,10 +4034,7 @@ func (c *msgCtx) cmdEval() {
 			_ = c.react("✅")
 			return
 		}
-		if len(v) > 3000 {
-			v = v[:3000] + "\n…"
-		}
-		c.reply(v)
+		c.sendLongText(v)
 	default:
 		c.reply(formatValue(v))
 	}
@@ -4050,9 +4043,6 @@ func (c *msgCtx) cmdEval() {
 func (c *msgCtx) runEvalProgram(body *ast.BlockStmt, env map[string]any) (any, error) {
 	if body == nil {
 		return nil, nil
-	}
-	if len(body.List) > 200 {
-		return nil, errors.New("eval: demasiadas instrucciones")
 	}
 	var last any
 	for _, st := range body.List {
@@ -4065,7 +4055,7 @@ func (c *msgCtx) runEvalProgram(body *ast.BlockStmt, env map[string]any) (any, e
 			last = v
 		case *ast.AssignStmt:
 			if len(s.Lhs) != 1 || len(s.Rhs) != 1 {
-				return nil, errors.New("eval: usa asignaciones simples (x := valor)")
+				return nil, errors.New("eval: usa una asignación por línea (x := valor)")
 			}
 			name, ok := s.Lhs[0].(*ast.Ident)
 			if !ok {
@@ -4077,8 +4067,24 @@ func (c *msgCtx) runEvalProgram(body *ast.BlockStmt, env map[string]any) (any, e
 			}
 			env[name.Name] = v
 			last = v
+		case *ast.DeclStmt:
+			// const/var de una línea: const codeContent = "…"
+			gen, ok := s.Decl.(*ast.GenDecl)
+			if !ok || len(gen.Specs) != 1 {
+				return nil, errors.New("eval: declaración no soportada")
+			}
+			vs, ok := gen.Specs[0].(*ast.ValueSpec)
+			if !ok || len(vs.Names) != 1 || len(vs.Values) != 1 {
+				return nil, errors.New("eval: usa una variable por línea (var x = valor)")
+			}
+			v, err := c.evalExpr(env, vs.Values[0])
+			if err != nil {
+				return nil, err
+			}
+			env[vs.Names[0].Name] = v
+			last = v
 		default:
-			return nil, errors.New("eval: solo expresiones y asignaciones (sin if, for, func ni import)")
+			return nil, errors.New("eval: instrucción no soportada (sin if, for, func ni import)")
 		}
 	}
 	return last, nil
@@ -4112,12 +4118,48 @@ func (c *msgCtx) evalExpr(env map[string]any, e ast.Expr) (any, error) {
 		return nil, fmt.Errorf("eval: variable desconocida %q", n.Name)
 	case *ast.ParenExpr:
 		return c.evalExpr(env, n.X)
+	case *ast.SelectorExpr:
+		// m.Info.Chat, client.SendMessage, proto.String…
+		obj, err := c.evalExpr(env, n.X)
+		if err != nil {
+			return nil, err
+		}
+		return evalLookup(obj, n.Sel.Name)
+	case *ast.CompositeLit:
+		// &waProto.Message{Conversation: proto.String("hola")}
+		kind := ""
+		switch t := n.Type.(type) {
+		case *ast.SelectorExpr:
+			kind = t.Sel.Name
+		case *ast.Ident:
+			kind = t.Name
+		}
+		fields := make(map[string]any, len(n.Elts))
+		for _, el := range n.Elts {
+			kv, ok := el.(*ast.KeyValueExpr)
+			if !ok {
+				return nil, errors.New("eval: escribe los campos con nombre (Campo: valor)")
+			}
+			key, ok := kv.Key.(*ast.Ident)
+			if !ok {
+				return nil, errors.New("eval: nombre de campo no válido")
+			}
+			v, err := c.evalExpr(env, kv.Value)
+			if err != nil {
+				return nil, err
+			}
+			fields[key.Name] = v
+		}
+		return evalMessage{kind: kind, fields: fields}, nil
 	case *ast.UnaryExpr:
 		v, err := c.evalExpr(env, n.X)
 		if err != nil {
 			return nil, err
 		}
 		switch n.Op {
+		case token.AND:
+			// &algo: en .eval la dirección no hace falta, se usa el valor.
+			return v, nil
 		case token.NOT:
 			return !truthy(v), nil
 		case token.SUB, token.ADD:
@@ -4159,14 +4201,6 @@ func (c *msgCtx) evalExpr(env map[string]any, e ast.Expr) (any, error) {
 		}
 		return evalBinary(n.Op, left, right)
 	case *ast.CallExpr:
-		id, ok := n.Fun.(*ast.Ident)
-		if !ok {
-			return nil, errors.New("eval: solo se llaman funciones simples, como texto(\"hola\")")
-		}
-		fn, ok := c.evalBuiltins()[id.Name]
-		if !ok {
-			return nil, fmt.Errorf("eval: función desconocida %q", id.Name)
-		}
 		args := make([]any, 0, len(n.Args))
 		for _, a := range n.Args {
 			v, err := c.evalExpr(env, a)
@@ -4174,6 +4208,35 @@ func (c *msgCtx) evalExpr(env map[string]any, e ast.Expr) (any, error) {
 				return nil, err
 			}
 			args = append(args, v)
+		}
+		// client.SendMessage(...) y cualquier método de un objeto evaluado.
+		if sel, ok := n.Fun.(*ast.SelectorExpr); ok {
+			obj, err := c.evalExpr(env, sel.X)
+			if err != nil {
+				return nil, err
+			}
+			method, err := evalLookup(obj, sel.Sel.Name)
+			if err != nil {
+				return nil, err
+			}
+			fn, ok := method.(evalFn)
+			if !ok {
+				return nil, fmt.Errorf("eval: .%s no es una función", sel.Sel.Name)
+			}
+			return fn.fn(args)
+		}
+		id, ok := n.Fun.(*ast.Ident)
+		if !ok {
+			return nil, errors.New("eval: solo se llaman funciones conocidas, como texto(\"hola\")")
+		}
+		if v, ok := env[id.Name]; ok {
+			if fn, ok := v.(evalFn); ok {
+				return fn.fn(args)
+			}
+		}
+		fn, ok := c.evalBuiltins()[id.Name]
+		if !ok {
+			return nil, fmt.Errorf("eval: función desconocida %q", id.Name)
 		}
 		return fn(args)
 	}
@@ -4275,6 +4338,26 @@ func formatValue(v any) string {
 	switch x := v.(type) {
 	case nil:
 		return "nil"
+	case evalFn:
+		return "función " + x.name
+	case evalMessage:
+		parts := make([]string, 0, len(x.fields))
+		for k, val := range x.fields {
+			parts = append(parts, k+": "+formatValue(val))
+		}
+		sort.Strings(parts)
+		return firstText(x.kind, "Message") + "{" + strings.Join(parts, ", ") + "}"
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, k+": "+formatValue(x[k]))
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
 	case string:
 		return x
 	case bool:
@@ -4299,6 +4382,143 @@ func (c *msgCtx) evalArg(args []any, i int) string {
 	return ""
 }
 
+// evalEnv son las variables que ve el programa de .eval.
+func (c *msgCtx) evalEnv() map[string]any {
+	return map[string]any{
+		"chat":    c.chat.String(),
+		"autor":   c.sender.String(),
+		"version": botVersion,
+		"ahora":   float64(time.Now().Unix()),
+		"ctx":     "ctx",
+		"m":       map[string]any{"Info": map[string]any{"Chat": c.chat.String(), "Sender": c.sender.String()}},
+		"client":  c.evalClient(),
+		"proto":   c.evalProto(),
+		"waProto": c.evalWAMessageTypes(),
+		"wa":      c.evalWAMessageTypes(),
+		"console": map[string]any{"log": c.evalConsoleLog()},
+	}
+}
+
+// evalFn es un método o función que .eval puede llamar.
+type evalFn struct {
+	name string
+	fn   func([]any) (any, error)
+}
+
+// evalMessage es un &waProto.Message{...} sin convertir todavía a whatsmeow.
+type evalMessage struct {
+	kind   string
+	fields map[string]any
+}
+
+// evalLookup resuelve un campo o método sobre un objeto de .eval.
+func evalLookup(obj any, key string) (any, error) {
+	switch o := obj.(type) {
+	case map[string]any:
+		if v, ok := o[key]; ok {
+			return v, nil
+		}
+		return nil, fmt.Errorf("eval: %q no existe", key)
+	case evalMessage:
+		if v, ok := o.fields[key]; ok {
+			return v, nil
+		}
+		return nil, fmt.Errorf("eval: el mensaje no tiene el campo %q", key)
+	}
+	return nil, fmt.Errorf("eval: no puedo leer .%s de %s", key, formatValue(obj))
+}
+
+// evalClient imita lo justo de *whatsmeow.Client para mandar mensajes tal como
+// se hace en Go, sin abrir nada más del cliente.
+func (c *msgCtx) evalClient() map[string]any {
+	return map[string]any{
+		"SendMessage": evalFn{name: "SendMessage", fn: c.evalSendMessage},
+		"IsConnected": evalFn{name: "IsConnected", fn: func([]any) (any, error) {
+			return c.client.IsConnected(), nil
+		}},
+	}
+}
+
+// evalSendMessage acepta client.SendMessage(ctx, m.Info.Chat, &waProto.Message{…})
+// o client.SendMessage(&waProto.Message{…}) y lo manda al chat actual.
+func (c *msgCtx) evalSendMessage(args []any) (any, error) {
+	if len(args) == 0 {
+		return nil, errors.New("SendMessage: falta el mensaje")
+	}
+	text, err := evalMessageText(args[len(args)-1])
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("SendMessage: el texto está vacío")
+	}
+	resp, err := c.client.SendMessage(context.Background(), c.chat, &waE2E.Message{Conversation: proto.String(text)})
+	if err != nil {
+		return nil, err
+	}
+	return string(resp.ID), nil
+}
+
+// evalMessageText saca el texto de un mensaje escrito como en Go.
+func evalMessageText(v any) (string, error) {
+	switch m := v.(type) {
+	case string:
+		return m, nil
+	case evalMessage:
+		if t, ok := m.fields["Conversation"]; ok {
+			return formatValue(t), nil
+		}
+		if ext, ok := m.fields["ExtendedTextMessage"]; ok {
+			if em, ok := ext.(evalMessage); ok {
+				if t, ok := em.fields["Text"]; ok {
+					return formatValue(t), nil
+				}
+			}
+		}
+		return "", errors.New("eval: usa Conversation o ExtendedTextMessage{Text: …}; para fotos está imagen() y para videos video()")
+	}
+	return formatValue(v), nil
+}
+
+// evalProto imita proto.String/Bool/Int: en .eval el valor ya es el valor.
+func (c *msgCtx) evalProto() map[string]any {
+	mismo := func(a []any) (any, error) {
+		if len(a) == 0 {
+			return "", nil
+		}
+		return a[0], nil
+	}
+	return map[string]any{
+		"String": evalFn{name: "String", fn: mismo},
+		"Bool":   evalFn{name: "Bool", fn: mismo},
+		"Int":    evalFn{name: "Int", fn: mismo},
+		"Int64":  evalFn{name: "Int64", fn: mismo},
+	}
+}
+
+// evalWAMessageTypes hace que waProto.Message y wa.Message existan como nombre.
+func (c *msgCtx) evalWAMessageTypes() map[string]any {
+	return map[string]any{
+		"Message": evalFn{name: "Message", fn: func([]any) (any, error) {
+			return nil, errors.New("eval: escribe &waProto.Message{Conversation: proto.String(\"…\")}")
+		}},
+	}
+}
+
+// evalConsoleLog permite console.log(…) como en JavaScript.
+func (c *msgCtx) evalConsoleLog() evalFn {
+	return evalFn{name: "log", fn: func(a []any) (any, error) {
+		parts := make([]string, 0, len(a))
+		for i := range a {
+			parts = append(parts, c.evalArg(a, i))
+		}
+		if text := strings.Join(parts, " "); strings.TrimSpace(text) != "" {
+			c.reply(text)
+		}
+		return nil, nil
+	}}
+}
+
 // evalBuiltins son las únicas funciones disponibles en .eval. Todo lo demás
 // (leer archivos, lanzar procesos, importar paquetes) queda fuera a propósito.
 func (c *msgCtx) evalBuiltins() map[string]func([]any) (any, error) {
@@ -4306,6 +4526,43 @@ func (c *msgCtx) evalBuiltins() map[string]func([]any) (any, error) {
 		"texto": func(a []any) (any, error) {
 			c.reply(c.evalArg(a, 0))
 			return nil, nil
+		},
+		"enviar": func(a []any) (any, error) {
+			c.reply(c.evalArg(a, 0))
+			return nil, nil
+		},
+		// codigo("javascript", code) manda un bloque ```javascript …```.
+		"codigo": func(a []any) (any, error) {
+			lang, body := "", c.evalArg(a, 0)
+			if len(a) > 1 {
+				lang, body = c.evalArg(a, 0), c.evalArg(a, 1)
+			}
+			c.reply("```" + lang + "\n" + body + "\n```")
+			return nil, nil
+		},
+		"bloque": func(a []any) (any, error) {
+			c.reply("```\n" + c.evalArg(a, 0) + "\n```")
+			return nil, nil
+		},
+		// js(código) lo ejecuta con node si está instalado. Solo el dueño: corre
+		// código de verdad en el teléfono.
+		"js": func(a []any) (any, error) {
+			if owner == "" || !isOwnerJID(c.sender) {
+				return nil, errors.New("js: ejecuta código en el teléfono, así que necesita OWNER_NUMBER y usarse desde el número del dueño")
+			}
+			node, err := exec.LookPath("node")
+			if err != nil {
+				return nil, errors.New("js: falta node; instálalo con pkg install nodejs")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, node, "-e", c.evalArg(a, 0))
+			var out bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &out
+			if err := cmd.Run(); err != nil {
+				return nil, fmt.Errorf("js: %v\n%s", err, clampText(strings.TrimSpace(out.String()), 1500))
+			}
+			return clampText(strings.TrimSpace(out.String()), 3000), nil
 		},
 		"responder": func(a []any) (any, error) {
 			c.reply(c.evalArg(a, 0))
