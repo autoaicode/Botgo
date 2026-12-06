@@ -91,7 +91,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.18.0"
+	botVersion = "1.19.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -242,10 +242,7 @@ func main() {
 		time.Sleep(2 * time.Second)
 	}
 
-	fmt.Println("🦈🌊━━━━━━━━━━━━━━━━━━━━━🌊🦈")
-	fmt.Println("    ｡ﾟ•┈୨ 🦈 GURA BOT 🦈 ୧┈•ﾟ｡")
-	fmt.Println("          aaa~ 💙  v" + botVersion)
-	fmt.Println("🦈🌊━━━━━━━━━━━━━━━━━━━━━🌊🦈")
+	printBootBanner()
 
 	if runtime.GOOS == "android" {
 		fmt.Println("📱 Termux detectado. Para dejarlo encendido: `termux-wake-lock` (y desactiva la optimización de batería para Termux).")
@@ -753,9 +750,11 @@ const (
 	clrReset  = "\033[0m"
 	clrBold   = "\033[1m"
 	clrDim    = "\033[2m"
-	clrCyan   = "\033[36m"
+	clrCyan   = "\033[96m" // cian brillante, el azul de Gura
+	clrPink   = "\033[95m" // acento rosa
 	clrGreen  = "\033[32m"
 	clrYellow = "\033[33m"
+	clrRed    = "\033[91m"
 )
 
 type hudEntry struct {
@@ -964,15 +963,15 @@ func (h *consoleHUD) draw() {
 	// Los mensajes van en su propia tarjeta, sin animación: al terminar se
 	// borra y vuelve la pantalla de espera animada.
 	if cur != nil {
-		title := "💬 mensaje · " + cur.at.Format("15:04:05")
+		title := "🦈 mensaje · " + cur.at.Format("15:04:05")
 		if queued > 0 {
 			title += fmt.Sprintf(" · %d en cola", queued)
 		}
-		b.WriteString(clrCyan + hudTop(title, width) + clrReset + "\n")
-		for _, ln := range hudWrap("👤 "+cur.from, inner) {
+		b.WriteString(clrPink + hudTop(title, width) + clrReset + "\n")
+		for _, ln := range hudWrap("🦈 "+cur.from, inner) {
 			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrBold + ln + clrReset + "\n")
 		}
-		for _, ln := range hudWrap("📍 "+cur.chat+" · 🏷️ "+cur.kind, inner) {
+		for _, ln := range hudWrap("🌊 "+cur.chat+" · 🏷️ "+cur.kind, inner) {
 			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
 		}
 		b.WriteString("  " + clrCyan + "│" + clrReset + "\n")
@@ -980,7 +979,7 @@ func (h *consoleHUD) draw() {
 			b.WriteString("  " + clrCyan + "│" + clrReset + " " + ln + "\n")
 		}
 		if cur.cmd != "" {
-			line := "⌨️  comando " + cur.cmd
+			line := "🎣 comando " + cur.cmd
 			if cur.args != "" {
 				line += " · args: " + cur.args
 			}
@@ -999,16 +998,23 @@ func (h *consoleHUD) draw() {
 			b.WriteString("  " + clrDim + ln + clrReset + "\n")
 		}
 	} else {
-		status := "Conectando con WhatsApp"
+		status := "🌊 Sumergiéndome en WhatsApp"
 		switch {
 		case justConnected:
-			status = "✅ Conectado a WhatsApp"
+			status = "💙 ¡Conectado! aaa~"
 		case connected:
-			status = "En línea · esperando mensajes"
+			status = "🦈 En línea · esperando mensajes"
 		}
-		dots := strings.Repeat("·", frame%4)
+		status += strings.Repeat("·", frame%4)
 		b.WriteString(clrCyan + hudTop("🦈 "+botName+" v"+botVersion, width) + clrReset + "\n")
-		b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrGreen + clrBold + hudSpinner(frame) + clrReset + " " + status + clrDim + dots + clrReset + "\n")
+		for i, ln := range hudWrap(status, inner-2) {
+			prefix := "  " + clrCyan + "│" + clrReset + " "
+			if i == 0 {
+				b.WriteString(prefix + clrPink + clrBold + hudSpinner(frame) + clrReset + " " + clrGreen + clrBold + ln + clrReset + "\n")
+			} else {
+				b.WriteString(prefix + "  " + clrGreen + ln + clrReset + "\n")
+			}
+		}
 		wave := inner - 1
 		if wave > 60 {
 			wave = 60
@@ -1029,13 +1035,13 @@ func (h *consoleHUD) draw() {
 		for _, ln := range hudWrap(fmt.Sprintf("🧠 %s · ⚙️ %d gorutinas · %d núcleos", hudBytes(heapBytes), goroutines, runtime.NumCPU()), inner) {
 			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
 		}
-		for _, ln := range hudWrap(fmt.Sprintf("⏱ %s · 💬 %d mensajes · ⌨️ %d comandos", formatUptime(time.Since(start)), msgs, cmds), inner) {
+		for _, ln := range hudWrap(fmt.Sprintf("⏱ %s · 🐟 %d mensajes · 🎣 %d comandos", formatUptime(time.Since(start)), msgs, cmds), inner) {
 			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
 		}
 		b.WriteString(clrCyan + hudBottom(width) + clrReset + "\n")
 		b.WriteString("\n")
-		for _, ln := range hudWrap("🌊 Escribe "+string(prefixes[0])+"menu en WhatsApp para ver todos los comandos.", width-2) {
-			b.WriteString("  " + clrDim + ln + clrReset + "\n")
+		for _, ln := range hudWrap("🦈 aaa~ · escribe "+string(prefixes[0])+"menu en WhatsApp para ver todos los comandos 💙", width-2) {
+			b.WriteString("  " + clrPink + ln + clrReset + "\n")
 		}
 	}
 	b.WriteString("\033[J")
@@ -1077,29 +1083,75 @@ func hudRuneCells(r rune) int {
 	return 1
 }
 
+// hudCells mide el texto visible e ignora los códigos ANSI de color, para que
+// las barras y acentos no descuadren el marco.
 func hudCells(s string) int {
 	n := 0
+	esc := false
 	for _, r := range s {
+		if esc {
+			if r >= '@' && r <= '~' {
+				esc = false
+			}
+			continue
+		}
+		if r == '\x1b' {
+			esc = true
+			continue
+		}
 		n += hudRuneCells(r)
 	}
 	return n
 }
 
+// hudTop dibuja el borde superior con la ola a la izquierda y el tiburón a la
+// derecha; el título se recorta si no cabe para que nunca rompa el marco.
 func hudTop(label string, width int) string {
-	head := "  ╭─ " + label + " "
-	n := width - 1 - hudCells(head)
+	head := "  🌊╭─ "
+	tail := "─🦈"
+	maxLabel := width - 1 - hudCells(head) - hudCells(tail) - 2
+	if maxLabel < 1 {
+		maxLabel = 1
+	}
+	head += hudTrunc(label, maxLabel) + " "
+	n := width - 1 - hudCells(head) - hudCells(tail)
 	if n < 2 {
 		n = 2
 	}
-	return head + strings.Repeat("─", n)
+	return head + strings.Repeat("─", n) + tail
 }
 
 func hudBottom(width int) string {
-	n := width - 4
+	tail := "🌊"
+	n := width - 1 - hudCells("  ╰") - hudCells(tail)
 	if n < 2 {
 		n = 2
 	}
-	return "  ╰" + strings.Repeat("─", n)
+	return "  ╰" + strings.Repeat("─", n) + tail
+}
+
+// hudTrunc recorta un texto por celdas de terminal, sin partir emoji.
+func hudTrunc(s string, max int) string {
+	if max < 1 {
+		return ""
+	}
+	if hudCells(s) <= max {
+		return s
+	}
+	if max == 1 {
+		return "…"
+	}
+	var out []rune
+	w := 0
+	for _, r := range s {
+		rw := hudRuneCells(r)
+		if w+rw > max-1 {
+			break
+		}
+		out = append(out, r)
+		w += rw
+	}
+	return string(out) + "…"
 }
 
 // samplePerfLocked refresca una vez por segundo el uso de CPU y RAM del
@@ -1202,6 +1254,8 @@ func readLoadAvg() (float64, bool) {
 }
 
 // hudBar dibuja una barra de progreso de n celdas para un porcentaje.
+// hudBar pinta la barra con el color de Gura: verde tranquilo, amarillo cuando
+// sube y rojo si el dispositivo va ahogado.
 func hudBar(pct float64, n int) string {
 	if pct < 0 {
 		pct = 0
@@ -1213,7 +1267,34 @@ func hudBar(pct float64, n int) string {
 	if filled > n {
 		filled = n
 	}
-	return strings.Repeat("█", filled) + strings.Repeat("░", n-filled)
+	color := clrGreen
+	switch {
+	case pct >= 85:
+		color = clrRed
+	case pct >= 60:
+		color = clrYellow
+	}
+	return color + strings.Repeat("█", filled) + clrDim + strings.Repeat("░", n-filled) + clrReset
+}
+
+// printBootBanner pinta el cartel de arranque con la paleta de Gura.
+func printBootBanner() {
+	lines := []string{
+		"   🦈🌊━━━━━━━━━━━━━━━━━━━━━🌊🦈",
+		"       ｡ﾟ•┈୨ 🦈 G U R A   B O T 🦈 ୧┈•ﾟ｡",
+		"             aaa~ 💙  v" + botVersion,
+		"   🦈🌊━━━━━━━━━━━━━━━━━━━━━🌊🦈",
+	}
+	if !stdoutIsTTY() {
+		for _, ln := range lines {
+			fmt.Println(ln)
+		}
+		return
+	}
+	fmt.Println(clrCyan + lines[0] + clrReset)
+	fmt.Println(clrPink + lines[1] + clrReset)
+	fmt.Println(clrCyan + lines[2] + clrReset)
+	fmt.Println(clrCyan + lines[3] + clrReset)
 }
 
 func hudBytes(n uint64) string {
@@ -1235,14 +1316,24 @@ func hudSpinner(frame int) string {
 	return string(hudSpinFrames[frame%len(hudSpinFrames)])
 }
 
-// hudWave dibuja una onda que se desplaza en cada fotograma.
+// hudWave dibuja una ola que se desplaza y un tiburón que la surca de lado a
+// lado, el detalle marinero de la consola.
 func hudWave(frame, n int) string {
 	pat := []rune("▁▂▃▄▅▆▇█▇▆▅▄▃▂▁")
-	out := make([]rune, n)
-	for i := range out {
-		out[i] = pat[(frame+i)%len(pat)]
+	out := make([]string, n)
+	for i := 0; i < n; i++ {
+		out[i] = string(pat[(frame+i)%len(pat)])
 	}
-	return string(out)
+	if n >= 4 {
+		span := n - 2
+		p := (frame / 2) % (2 * span)
+		if p >= span {
+			p = 2*span - 1 - p
+		}
+		out[p] = "🦈"
+		out[p+1] = ""
+	}
+	return strings.Join(out, "")
 }
 
 // hudWrap parte el texto en líneas de ancho fijo sin cortar palabras si se
