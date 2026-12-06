@@ -35,6 +35,7 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"database/sql"
+	_ "embed"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -89,8 +90,8 @@ import (
 )
 
 const (
-	botName    = "BotGo"
-	botVersion = "1.17.0"
+	botName    = "GuraBot"
+	botVersion = "1.18.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -109,8 +110,7 @@ const (
 
 	sessionDir = "sessions"
 
-	welcomeDefault = "👋 ¡Bienvenido {nombre} a *{grupo}*!"
-	menuPerPage    = 10
+	welcomeDefault = "🦈 ¡Bienvenido {nombre} a *{grupo}*! aaa~ 🌊"
 	maxMediaCache  = 300
 
 	// Descargas: límites para no reventar los datos ni la RAM del teléfono.
@@ -129,6 +129,11 @@ const (
 	// aceptar tanto "#ping" como "# ping".
 	trimSpaceChars = " \t\r\n\u00a0"
 )
+
+// menuBanner es la imagen que acompaña al menú (temática Gawr Gura).
+//
+//go:embed assets/gura-menu.jpg
+var menuBanner []byte
 
 var (
 	startTime = time.Now()
@@ -236,6 +241,11 @@ func main() {
 	if os.Getenv("BOTGO_RESTART_DELAY") == "1" {
 		time.Sleep(2 * time.Second)
 	}
+
+	fmt.Println("🦈🌊━━━━━━━━━━━━━━━━━━━━━🌊🦈")
+	fmt.Println("    ｡ﾟ•┈୨ 🦈 GURA BOT 🦈 ୧┈•ﾟ｡")
+	fmt.Println("          aaa~ 💙  v" + botVersion)
+	fmt.Println("🦈🌊━━━━━━━━━━━━━━━━━━━━━🌊🦈")
 
 	if runtime.GOOS == "android" {
 		fmt.Println("📱 Termux detectado. Para dejarlo encendido: `termux-wake-lock` (y desactiva la optimización de batería para Termux).")
@@ -997,7 +1007,7 @@ func (h *consoleHUD) draw() {
 			status = "En línea · esperando mensajes"
 		}
 		dots := strings.Repeat("·", frame%4)
-		b.WriteString(clrCyan + hudTop("🤖 "+botName+" v"+botVersion, width) + clrReset + "\n")
+		b.WriteString(clrCyan + hudTop("🦈 "+botName+" v"+botVersion, width) + clrReset + "\n")
 		b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrGreen + clrBold + hudSpinner(frame) + clrReset + " " + status + clrDim + dots + clrReset + "\n")
 		wave := inner - 1
 		if wave > 60 {
@@ -1024,7 +1034,7 @@ func (h *consoleHUD) draw() {
 		}
 		b.WriteString(clrCyan + hudBottom(width) + clrReset + "\n")
 		b.WriteString("\n")
-		for _, ln := range hudWrap("Escribe "+string(prefixes[0])+"menu en WhatsApp para ver los comandos.", width-2) {
+		for _, ln := range hudWrap("🌊 Escribe "+string(prefixes[0])+"menu en WhatsApp para ver todos los comandos.", width-2) {
 			b.WriteString("  " + clrDim + ln + clrReset + "\n")
 		}
 	}
@@ -1524,7 +1534,7 @@ func (app *App) initCommands() {
 	}
 
 	// General
-	add(&command{name: "menu", aliases: []string{"comandos"}, usage: ".menu [página]",
+	add(&command{name: "menu", aliases: []string{"comandos"}, usage: ".menu",
 		desc: "Lista de comandos", cat: "General", run: (*msgCtx).cmdMenu})
 	add(&command{name: "help", aliases: []string{"ayuda"}, usage: ".help <comando>",
 		desc: "Detalle y uso de un comando", cat: "General", run: (*msgCtx).cmdHelp})
@@ -1801,68 +1811,89 @@ func (app *App) findCommand(name string) *command {
 // ─────────────────────────── Comandos: general ───────────────────────────
 
 func (c *msgCtx) cmdMenu() {
-	page := 1
-	if n, err := strconv.Atoi(strings.TrimSpace(c.args)); err == nil && n > 0 {
-		page = n
+	menu := c.app.menuText(c.info.PushName)
+	if len(menuBanner) > 0 {
+		if err := c.sendImageData(menuBanner, "image/jpeg", "🦈 *"+botName+"* · menú 🌊"); err != nil {
+			fmt.Println("⚠️  No pude enviar la imagen del menú:", err)
+		}
 	}
-	text, _ := c.app.menuPage(page, c.info.PushName)
-	c.reply(text)
+	// El menú completo pasa de 6000 caracteres: se manda sin recortar para que
+	// siga siendo un solo mensaje.
+	if !repliableChat(c.chat) {
+		return
+	}
+	c.delayOnce()
+	if _, err := sendText(c.client, c.chat, menu); err != nil {
+		fmt.Printf("⚠️  No se pudo enviar el menú a %s: %v\n", c.chat, err)
+	}
 }
 
-func (app *App) menuPage(page int, name string) (string, int) {
-	var pages [][]string
-	var cur []string
-	count := 0
-	lastCat := ""
+// themeCatEmoji pone la decoración de cada categoría del menú.
+func themeCatEmoji(cat string) string {
+	switch cat {
+	case "General":
+		return "🐟"
+	case "Utilidades":
+		return "🐚"
+	case "Multimedia":
+		return "🎨"
+	case "Descargas":
+		return "🎵"
+	case "Consultas":
+		return "🔎"
+	case "Diversión":
+		return "🎉"
+	case "Grupos":
+		return "👥"
+	case "IA":
+		return "🤖"
+	case "Notas":
+		return "📝"
+	case "Extras":
+		return "✨"
+	}
+	return "🦈"
+}
 
-	for _, cmd := range app.cmds {
-		if cmd.cat != lastCat {
-			if count >= menuPerPage {
-				pages = append(pages, cur)
-				cur, count = nil, 0
-			}
-			cur = append(cur, "╭─ "+cmd.cat)
-			lastCat = cmd.cat
-		}
-		if count >= menuPerPage {
-			pages = append(pages, cur)
-			cur, count = nil, 0
-		}
-		cur = append(cur, fmt.Sprintf("┃ %s%s — %s", string(prefixes[0]), cmd.name, cmd.desc))
-		count++
-	}
-	if len(cur) > 0 {
-		pages = append(pages, cur)
-	}
-	if len(pages) == 0 {
-		return "No hay comandos.", 1
-	}
-	if page > len(pages) {
-		page = len(pages)
-	}
-
+// menuText arma el menú completo en un solo mensaje: todas las categorías y
+// comandos juntos, sin páginas ni mensajes sueltos.
+func (app *App) menuText(name string) string {
 	if name == "" {
 		name = "amigo"
 	}
-
+	p := string(prefixes[0])
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "╭━━━〔 🤖 %s v%s 〕━━━⬣\n", botName, botVersion)
-	fmt.Fprintf(&sb, "┃ 👤 Hola, %s\n", clampText(name, 40))
-	fmt.Fprintf(&sb, "┃ 🔑 Prefijo: %s   ·   Página %d/%d\n", string(prefixes[0]), page, len(pages))
-	sb.WriteString("╰━━━━━━━━━━━━━━━━━━⬣\n\n")
-	sb.WriteString(strings.Join(pages[page-1], "\n"))
-	sb.WriteString("\n\n╰━━━━━━━━━━━━━━━━━━⬣\n")
-	sb.WriteString(fmt.Sprintf("💡 %shelp <comando> para ver el detalle.", string(prefixes[0])))
-	if page < len(pages) {
-		sb.WriteString(fmt.Sprintf("\n📄 Siguiente página: %smenu %d", string(prefixes[0]), page+1))
+	sb.WriteString("🦈🌊━━━━━━━━━━━━━━━━━━━━━🌊🦈\n")
+	sb.WriteString("    ｡ﾟ•┈୨ 🦈 *G U R A   B O T* 🦈 ୧┈•ﾟ｡\n")
+	fmt.Fprintf(&sb, "          🌊 v%s · aaa~ 💙\n", botVersion)
+	sb.WriteString("🦈🌊━━━━━━━━━━━━━━━━━━━━━🌊🦈\n\n")
+	fmt.Fprintf(&sb, "👤 ¡Hola, *%s*!\n", clampText(name, 40))
+	fmt.Fprintf(&sb, "🔑 Prefijo: *%s*  ·  🌊 Todo el menú, en un solo mensaje\n\n", p)
+
+	lastCat := ""
+	for _, cmd := range app.cmds {
+		if cmd.cat != lastCat {
+			if lastCat != "" {
+				sb.WriteString("╰────────────────────\n\n")
+			}
+			fmt.Fprintf(&sb, "╭─ %s *%s*\n", themeCatEmoji(cmd.cat), cmd.cat)
+			lastCat = cmd.cat
+		}
+		fmt.Fprintf(&sb, "│ 🦈 %s%s — %s\n", p, cmd.name, cmd.desc)
 	}
-	return sb.String(), len(pages)
+	if lastCat != "" {
+		sb.WriteString("╰────────────────────\n")
+	}
+	sb.WriteString("\n🦈🌊━━━━━━━━━━━━━━━━━━━━━🌊🦈\n")
+	fmt.Fprintf(&sb, "💡 %shelp <comando> para ver el detalle.\n", p)
+	sb.WriteString("🦈 aaa~ ¡a darle! 💙")
+	return sb.String()
 }
 
 func (c *msgCtx) cmdHelp() {
 	name := strings.TrimPrefix(strings.TrimSpace(c.args), string(prefixes[0]))
 	if name == "" {
-		c.reply(fmt.Sprintf("Uso: %shelp <comando>\nEjemplo: %shelp sticker", string(prefixes[0]), string(prefixes[0])))
+		c.reply(fmt.Sprintf("🦈 Uso: %shelp <comando>\nEjemplo: %shelp sticker", string(prefixes[0]), string(prefixes[0])))
 		return
 	}
 	cmd := c.app.findCommand(name)
@@ -1882,11 +1913,13 @@ func (c *msgCtx) cmdHelp() {
 	}
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "📖 *%s*\n\n", cmd.name)
-	fmt.Fprintf(&sb, "• Descripción: %s\n", cmd.desc)
-	fmt.Fprintf(&sb, "• Uso: %s\n", cmd.usage)
-	fmt.Fprintf(&sb, "• Categoría: %s\n", cmd.cat)
-	fmt.Fprintf(&sb, "• Permisos: %s\n", perm)
+	sb.WriteString("🦈🌊━━━━━━━━━━━━━━━🌊🦈\n")
+	fmt.Fprintf(&sb, "🦈 *%s* %s\n", cmd.name, themeCatEmoji(cmd.cat))
+	sb.WriteString("🦈🌊━━━━━━━━━━━━━━━🌊🦈\n\n")
+	fmt.Fprintf(&sb, "• 🌊 Descripción: %s\n", cmd.desc)
+	fmt.Fprintf(&sb, "• 🎣 Uso: %s\n", cmd.usage)
+	fmt.Fprintf(&sb, "• 🐚 Categoría: %s %s\n", themeCatEmoji(cmd.cat), cmd.cat)
+	fmt.Fprintf(&sb, "• 🛡️ Permisos: %s\n", perm)
 	if len(cmd.aliases) > 0 {
 		fmt.Fprintf(&sb, "• Alias: %s\n", strings.Join(cmd.aliases, ", "))
 	}
@@ -2925,11 +2958,16 @@ func (c *msgCtx) sendSticker(webp []byte) error {
 }
 
 func (c *msgCtx) sendImagePNG(png []byte, caption string) error {
+	return c.sendImageData(png, "image/png", caption)
+}
+
+// sendImageData sube y manda una imagen con el mime indicado.
+func (c *msgCtx) sendImageData(data []byte, mime, caption string) error {
 	c.delayOnce()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	resp, err := c.client.Upload(ctx, png, whatsmeow.MediaImage)
+	resp, err := c.client.Upload(ctx, data, whatsmeow.MediaImage)
 	if err != nil {
 		return err
 	}
@@ -2940,7 +2978,7 @@ func (c *msgCtx) sendImagePNG(png []byte, caption string) error {
 		FileEncSHA256: resp.FileEncSHA256,
 		FileSHA256:    resp.FileSHA256,
 		FileLength:    proto.Uint64(resp.FileLength),
-		Mimetype:      proto.String("image/png"),
+		Mimetype:      proto.String(mime),
 		Caption:       proto.String(caption),
 	}}
 	_, err = c.client.SendMessage(ctx, c.chat, msg)
@@ -4673,7 +4711,7 @@ func richVistaPrevia(c *msgCtx) *waE2E.Message {
 	return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
 		Text:        proto.String(text),
 		MatchedText: proto.String(link),
-		Title:       proto.String("BotGo · bot de WhatsApp en Go"),
+		Title:       proto.String("🦈 " + botName + " · bot de WhatsApp en Go"),
 		Description: proto.String("Un solo main.go, sesión SQLite y actualizaciones automáticas."),
 	}}
 }
@@ -4696,7 +4734,7 @@ func richBotones(c *msgCtx) *waE2E.Message {
 			Subtitle: proto.String("NativeFlow"),
 		},
 		Body:   &waE2E.InteractiveMessage_Body{Text: proto.String("Tres botones reales: abrir un enlace, copiar un texto y llamar.")},
-		Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String("BotGo · rich 3")},
+		Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String("🦈 " + botName + " · rich 3")},
 		InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
 			NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
 				Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
@@ -4737,7 +4775,7 @@ func richLista(c *msgCtx) *waE2E.Message {
 			Subtitle: proto.String("single_select"),
 		},
 		Body:   &waE2E.InteractiveMessage_Body{Text: proto.String("Un menú desplegable con dos secciones y cuatro filas.")},
-		Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String("BotGo · rich 4")},
+		Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String("🦈 " + botName + " · rich 4")},
 		InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
 			NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
 				Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{{
@@ -4766,7 +4804,7 @@ func richInteractivo(c *msgCtx) *waE2E.Message {
 			Subtitle: proto.String("NativeFlow"),
 		},
 		Body:   &waE2E.InteractiveMessage_Body{Text: proto.String("Este es el formato moderno de WhatsApp: botones que devuelven un id y que el bot puede leer.")},
-		Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String("BotGo · rich 5")},
+		Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String("🦈 " + botName + " · rich 5")},
 		InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
 			NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
 				Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
@@ -4800,7 +4838,7 @@ func richCarrusel(c *msgCtx) *waE2E.Message {
 	return &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{
 		Header: &waE2E.InteractiveMessage_Header{HasMediaAttachment: proto.Bool(false)},
 		Body:   &waE2E.InteractiveMessage_Body{Text: proto.String("Desliza las tarjetas para ver cada opción.")},
-		Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String("BotGo · rich 6")},
+		Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String("🦈 " + botName + " · rich 6")},
 		InteractiveMessage: &waE2E.InteractiveMessage_CarouselMessage_{
 			CarouselMessage: &waE2E.InteractiveMessage_CarouselMessage{
 				Cards:            cards,
@@ -4933,7 +4971,7 @@ func richPlantilla(c *msgCtx) *waE2E.Message {
 			FourRowTemplate: &waE2E.TemplateMessage_FourRowTemplate{
 				Title:   title,
 				Content: hsm("Plantilla con título, contenido y pie, más un botón de respuesta rápida."),
-				Footer:  hsm("BotGo · rich 7"),
+				Footer:  hsm("🦈 " + botName + " · rich 7"),
 				Buttons: []*waE2E.TemplateButton{button},
 			},
 		},
@@ -5050,7 +5088,7 @@ func richBotMessage(inner *waE2E.AIRichResponseMessage) *waE2E.Message {
 			DeviceListMetadata:        &waE2E.DeviceListMetadata{},
 			DeviceListMetadataVersion: proto.Int32(2),
 			BotMetadata: &waAICommon.BotMetadata{
-				MessageDisclaimerText:       proto.String("BotGo · respuesta AI"),
+				MessageDisclaimerText:       proto.String("🦈 " + botName + " · respuesta AI"),
 				RichResponseSourcesMetadata: &waAICommon.BotSourcesMetadata{},
 			},
 		},
@@ -8253,7 +8291,7 @@ func (c *msgCtx) cmdPublicar() {
 		parts := strings.SplitN(raw, "|", 2)
 		title, bodyText = strings.TrimSpace(parts[0]), parts[1]
 	}
-	res, err := yosoPostTelegraph("https://api.telegra.ph/createAccount", map[string]any{"short_name": "botgo", "author_name": "BotGo"})
+	res, err := yosoPostTelegraph("https://api.telegra.ph/createAccount", map[string]any{"short_name": "botgo", "author_name": botName})
 	if err != nil {
 		c.fail(err)
 		return
@@ -8278,7 +8316,7 @@ func (c *msgCtx) cmdPublicar() {
 		return
 	}
 	page, err := yosoPostTelegraph("https://api.telegra.ph/createPage", map[string]any{
-		"access_token": token, "title": clampText(title, 250), "author_name": "BotGo", "content": content,
+		"access_token": token, "title": clampText(title, 250), "author_name": botName, "content": content,
 	})
 	if err != nil {
 		c.fail(err)

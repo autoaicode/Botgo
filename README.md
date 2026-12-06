@@ -1,4 +1,4 @@
-# BotGo — bot de WhatsApp en un solo archivo (Go)
+# 🦈 GuraBot — bot de WhatsApp en un solo archivo (Go)
 
 Bot de WhatsApp con [whatsmeow](https://github.com/tulir/whatsmeow). Todo el bot vive en
 `main.go`: vinculación por **código de 8 dígitos** y comandos con `switch`.
@@ -249,7 +249,7 @@ o separado del comando: `#ping` y `# ping` funcionan igual.
 
 | Comando | Qué hace |
 |---------|----------|
-| `.menu [página]` | Menú paginado por categorías |
+| `.menu` | Menú completo con imagen (temática Gawr Gura) en un solo mensaje, sin páginas |
 | `.help <comando>` | Descripción, uso, alias y permisos |
 | `.ping` | Latencia de envío, uptime, versión y estado |
 | `.version` (`.ver`) | Versión, plataforma, uptime y estado de las actualizaciones |
