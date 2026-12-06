@@ -486,7 +486,8 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 
 Pensado para crecer con más comandos:
 
-- **Termux: modo adaptativo por rendimiento.** Con el **100 % de rendimiento** cada mensaje se atiende al instante en su propia goroutine: sin retraso humano, sin cola y sin límite de comandos en paralelo. Al bajar el rendimiento aparece una espera proporcional y se reduce la concurrencia; con **10 % o menos** el rendimiento es el mínimo: **3 s de espera** y un solo comando a la vez. La espera total nunca pasa de 3 s. El retraso humano de 2–5 s (`minReplyDelay`/`maxReplyDelay`) no se aplica en Termux.
+- **Termux: modo adaptativo por rendimiento.** Del **100 % al 50 %** el bot va al máximo: cada mensaje se atiende al instante en su propia goroutine, sin retraso humano, sin cola y sin límite de comandos en paralelo. Por debajo del 50 % aparece una espera proporcional y se reduce la concurrencia; con **10 % o menos** el rendimiento es el mínimo: **3 s de espera** y un solo comando a la vez. La espera total nunca pasa de 3 s. El retraso humano de 2–5 s (`minReplyDelay`/`maxReplyDelay`) no se aplica en Termux.
+- **Sin Internet:** la consola pasa sola a `📡 Sin Internet · reconectando` con una animación de señal, burbujas y el tiburón, sin cerrar el bot. Un vigilante revisa la conexión cada 8 s y reintenta; al volver la red se reconecta y sigue donde estaba. Si el corte ocurre al arrancar con sesión guardada, ya no se cierra con error. También se activa con los eventos de desconexión y de keepalive agotado.
 - Fuera de Termux: cola de mensajes + **8 workers** (`workerCount`), para que ninguna ráfaga cree goroutines sin control.
 - SQLite en **WAL** con `synchronous=NORMAL`, `busy_timeout` y 16 MB de caché: sin bloqueos y
   con muchas menos escrituras a disco.

@@ -92,7 +92,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.21.0"
+	botVersion = "1.22.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -110,8 +110,9 @@ const (
 	minReplyDelay = 2 * time.Second
 	maxReplyDelay = 5 * time.Second
 
-	// Modo adaptativo de Termux: con rendimiento al 100 % no hay espera ni
-	// cola; desde 10 % hacia abajo el rendimiento es el mínimo (3 s de espera).
+	// Modo adaptativo de Termux: del 100 % al 50 % no hay espera ni cola; desde
+	// 50 % hacia abajo se limita, y en 10 % o menos está el mínimo (3 s).
+	termuxFullPerf = 50
 	termuxMinPerf  = 10
 	termuxMaxDelay = 3 * time.Second
 	termuxMaxSlots = 16
@@ -180,7 +181,8 @@ var (
 	// Lookup O(1) de prefijos ASCII (el caso normal) sin recorrer el slice.
 	prefixFast [128]bool
 
-	jobs chan *events.Message
+	jobs     chan *events.Message
+	stopping atomic.Bool
 )
 
 func init() {
@@ -252,7 +254,7 @@ func main() {
 
 	printBootBanner()
 	if isTermux() {
-		fmt.Println("🌊 Modo adaptativo: al 100% de rendimiento no hay límites ni colas; desde 10% hacia abajo, hasta 3 s de espera.")
+		fmt.Println("🌊 Modo adaptativo: del 100% al 50% de rendimiento no hay límites ni colas; desde 50% hacia abajo, hasta 3 s de espera.")
 	}
 
 	if runtime.GOOS == "android" {
@@ -340,9 +342,13 @@ func main() {
 		fmt.Printf("📱 Sesión encontrada (%s) en %s. Reconectando...\n", client.Store.ID.User, dbPath)
 		hud.activate()
 		if err := client.Connect(); err != nil {
-			fatal("no se pudo conectar con WhatsApp: %v", err)
+			// Sin Internet al arrancar: no se cierra; el vigilante reintenta y
+			// la consola muestra el modo offline con su animación.
+			fmt.Println("📡 Sin Internet o WhatsApp no responde:", err)
+			hud.setOffline()
 		}
 	}
+	startNetWatch(app)
 
 	// Actualización automática: revisa la última release de GitHub y, si hay
 	// una nueva, instala el binario y se reinicia solo (sin Go ni git).
@@ -352,6 +358,7 @@ func main() {
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
 
+	stopping.Store(true)
 	close(jobs)
 	client.Disconnect()
 	hud.shutdown()
@@ -809,6 +816,11 @@ type consoleHUD struct {
 	heapBytes  uint64
 	goroutines int
 	hasDevice  bool
+
+	// Sin Internet: se muestra el modo offline con su animación hasta que
+	// vuelva la red.
+	offline         bool
+	offlineNotified bool
 }
 
 var hud = newConsoleHUD()
@@ -890,7 +902,27 @@ func (h *consoleHUD) setOnline() {
 	h.mu.Lock()
 	h.connected = true
 	h.connectedAt = time.Now()
+	h.offline = false
+	h.offlineNotified = false
 	h.mu.Unlock()
+}
+
+// setOffline marca el modo sin Internet. No fuerza la consola si todavía no
+// está activa (por ejemplo, durante el código de vinculación).
+func (h *consoleHUD) setOffline() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	already := h.offlineNotified
+	h.offlineNotified = true
+	h.offline = true
+	h.connected = false
+	enabled := h.enabled
+	h.mu.Unlock()
+	if !enabled && !already {
+		fmt.Println("📡 Sin Internet. Reconectando cuando vuelva la red...")
+	}
 }
 
 func (h *consoleHUD) logMessage(id, from, chat, kind, text string) {
@@ -957,6 +989,7 @@ func (h *consoleHUD) draw() {
 	h.samplePerfLocked(now)
 	cur := h.cur
 	connected := h.connected
+	offline := h.offline
 	justConnected := connected && now.Sub(h.connectedAt) < 3*time.Second
 	msgs, cmds := h.msgs, h.cmds
 	queued := len(h.queue)
@@ -1007,6 +1040,37 @@ func (h *consoleHUD) draw() {
 		}
 		for _, ln := range hudWrap(perf, width-2) {
 			b.WriteString("  " + clrDim + ln + clrReset + "\n")
+		}
+	} else if offline {
+		// Animación especial: señal que late, burbujas y el tiburón nadando
+		// mientras se espera a que vuelva Internet.
+		b.WriteString(clrCyan + hudTop("📡 "+botName+" · sin Internet", width) + clrReset + "\n")
+		status := "📡 Sin Internet · reconectando " + hudNetBars(frame)
+		for i, ln := range hudWrap(status, inner-2) {
+			prefix := "  " + clrCyan + "│" + clrReset + " "
+			if i == 0 {
+				b.WriteString(prefix + clrPink + clrBold + hudSpinner(frame) + clrReset + " " + clrPink + clrBold + ln + clrReset + "\n")
+			} else {
+				b.WriteString(prefix + "  " + clrPink + ln + clrReset + "\n")
+			}
+		}
+		wave := inner - 1
+		if wave > 60 {
+			wave = 60
+		}
+		if wave > 0 {
+			if bubbles := hudBubbles(frame, wave); strings.TrimSpace(bubbles) != "" {
+				b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrCyan + bubbles + clrReset + "\n")
+			}
+			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrCyan + hudWave(frame, wave) + clrReset + "\n")
+		}
+		for _, ln := range hudWrap("🔌 Cuando vuelva la red me reconecto solita 💙", inner) {
+			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
+		}
+		b.WriteString(clrCyan + hudBottom(width) + clrReset + "\n")
+		b.WriteString("\n")
+		for _, ln := range hudWrap("🦈 aaa~ · esperando la señal para volver 💙", width-2) {
+			b.WriteString("  " + clrPink + ln + clrReset + "\n")
 		}
 	} else {
 		status := "🌊 Sumergiéndome en WhatsApp"
@@ -1335,6 +1399,31 @@ func hudSpinner(frame int) string {
 
 // hudWave dibuja una ola que se desplaza y un tiburón que la surca de lado a
 // lado, el detalle marinero de la consola.
+// hudNetBars dibuja la señal que sube y baja mientras se reconecta.
+func hudNetBars(frame int) string {
+	frames := []string{"▁", "▂▄", "▃▅▇", "▄▆█", "▅▇█", "▆█", "▇█", "█", "▇█", "▆█", "▅▇█", "▄▆█", "▃▅▇", "▂▄"}
+	return frames[frame%len(frames)]
+}
+
+// hudBubbles hace flotar burbujas sobre la ola del modo sin Internet.
+func hudBubbles(frame, n int) string {
+	if n < 4 {
+		return ""
+	}
+	cells := make([]string, n)
+	for i := range cells {
+		cells[i] = " "
+	}
+	for k := 0; k < 3; k++ {
+		p := (frame/2 + k*n/3) % n
+		if p+1 < n {
+			cells[p] = "🫧"
+			cells[p+1] = ""
+		}
+	}
+	return strings.Join(cells, "")
+}
+
 func hudWave(frame, n int) string {
 	pat := []rune("▁▂▃▄▅▆▇█▇▆▅▄▃▂▁")
 	out := make([]string, n)
@@ -1440,6 +1529,12 @@ func (app *App) onEvent(evt any) {
 			go app.welcomeJoin(v)
 		}
 
+	case *events.KeepAliveTimeout:
+		hud.setOffline()
+
+	case *events.Disconnected:
+		hud.setOffline()
+
 	case *events.LoggedOut:
 		fmt.Printf("⚠️  Sesión cerrada desde el teléfono. Borra %s y vuelve a vincular.\n", dbPath)
 	}
@@ -1468,13 +1563,32 @@ func startWorkers(app *App) {
 	}
 }
 
+// startNetWatch es el parche para cuando el celular se queda sin Internet:
+// marca el modo offline en la consola y reintenta conectar cada 8 segundos
+// hasta que vuelva la red.
+func startNetWatch(app *App) {
+	go func() {
+		for {
+			time.Sleep(8 * time.Second)
+			if stopping.Load() || app.client == nil || !app.client.IsLoggedIn() {
+				continue
+			}
+			if app.client.IsConnected() {
+				continue
+			}
+			hud.setOffline()
+			_ = app.client.Connect()
+		}
+	}()
+}
+
 // ─────────────────── Modo adaptativo de Termux ───────────────────
 //
-// La velocidad depende del rendimiento disponible del teléfono: al 100 % no
-// hay espera artificial ni cola y varios comandos corren a la vez; a medida
-// que baja el rendimiento se suma una espera proporcional y se reduce la
-// concurrencia, hasta el mínimo en 10 % o menos: 3 s de espera y uno a la vez.
-// La espera total nunca supera los 3 s.
+// La velocidad depende del rendimiento disponible del teléfono: del 100 % al
+// 50 % no hay espera artificial ni cola y varios comandos corren a la vez. Por
+// debajo del 50 % se suma una espera proporcional y se reduce la concurrencia,
+// hasta el mínimo en 10 % o menos: 3 s de espera y uno a la vez. La espera
+// total nunca supera los 3 s.
 
 var (
 	termuxPerfVal  int64
@@ -1538,27 +1652,27 @@ func termuxPerf() int {
 	return int(perf)
 }
 
-// adaptiveDelay calcula la espera: 0 al 100 % y hasta 3 s en 10 % o menos.
+// adaptiveDelay calcula la espera: 0 del 100 % al 50 %, hasta 3 s en 10 % o menos.
 func adaptiveDelay(perf int) time.Duration {
-	if perf >= 100 {
+	if perf >= termuxFullPerf {
 		return 0
 	}
 	if perf <= termuxMinPerf {
 		return termuxMaxDelay
 	}
-	frac := float64(100-perf) / float64(100-termuxMinPerf)
+	frac := float64(termuxFullPerf-perf) / float64(termuxFullPerf-termuxMinPerf)
 	return time.Duration(frac * float64(termuxMaxDelay))
 }
 
 // adaptiveSlots calcula cuántos comandos corren juntos; 0 significa sin límite.
 func adaptiveSlots(perf int) int {
-	if perf >= 100 {
+	if perf >= termuxFullPerf {
 		return 0
 	}
 	if perf <= termuxMinPerf {
 		return 1
 	}
-	slots := int(math.Round(1 + float64(perf-termuxMinPerf)/float64(100-termuxMinPerf)*float64(termuxMaxSlots-1)))
+	slots := int(math.Round(1 + float64(perf-termuxMinPerf)/float64(termuxFullPerf-termuxMinPerf)*float64(termuxMaxSlots-1)))
 	if slots < 1 {
 		slots = 1
 	}
@@ -1567,7 +1681,7 @@ func adaptiveSlots(perf int) int {
 
 // termuxPaceLabel resume el modo actual para la consola y #ping.
 func termuxPaceLabel(perf int) string {
-	if perf >= 100 {
+	if perf >= termuxFullPerf {
 		return "sin límites ni colas"
 	}
 	d := adaptiveDelay(perf)
