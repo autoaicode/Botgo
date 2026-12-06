@@ -90,7 +90,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.16.3"
+	botVersion = "1.17.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -776,6 +776,19 @@ type consoleHUD struct {
 	cur         *hudEntry
 	queue       []*hudEntry
 	stop        chan struct{}
+
+	// Rendimiento del dispositivo y del proceso, refrescado cada segundo.
+	perfAt     time.Time
+	cpuPct     float64
+	cpuTotal   uint64
+	cpuIdle    uint64
+	memPct     float64
+	memUsed    uint64
+	memTotal   uint64
+	loadAvg    float64
+	heapBytes  uint64
+	goroutines int
+	hasDevice  bool
 }
 
 var hud = newConsoleHUD()
@@ -921,12 +934,17 @@ func (h *consoleHUD) draw() {
 		}
 		h.cur.until = now.Add(ttl)
 	}
+	h.samplePerfLocked(now)
 	cur := h.cur
 	connected := h.connected
 	justConnected := connected && now.Sub(h.connectedAt) < 3*time.Second
 	msgs, cmds := h.msgs, h.cmds
 	queued := len(h.queue)
 	start := h.start
+	cpuPct, memPct := h.cpuPct, h.memPct
+	memUsed, memTotal := h.memUsed, h.memTotal
+	heapBytes, goroutines := h.heapBytes, h.goroutines
+	loadAvg, hasDevice := h.loadAvg, h.hasDevice
 	h.mu.Unlock()
 
 	width, inner := hudLayout()
@@ -962,6 +980,14 @@ func (h *consoleHUD) draw() {
 			}
 		}
 		b.WriteString(clrCyan + hudBottom(width) + clrReset + "\n")
+		// Rendimiento siempre visible, también mientras se muestran mensajes.
+		perf := fmt.Sprintf("⚙️ CPU %.0f%% · RAM %.0f%% · 🧠 %s · %d gorutinas", cpuPct, memPct, hudBytes(heapBytes), goroutines)
+		if !hasDevice {
+			perf = fmt.Sprintf("🧠 %s · %d gorutinas", hudBytes(heapBytes), goroutines)
+		}
+		for _, ln := range hudWrap(perf, width-2) {
+			b.WriteString("  " + clrDim + ln + clrReset + "\n")
+		}
 	} else {
 		status := "Conectando con WhatsApp"
 		switch {
@@ -979,6 +1005,19 @@ func (h *consoleHUD) draw() {
 		}
 		if wave > 0 {
 			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrCyan + hudWave(frame, wave) + clrReset + "\n")
+		}
+		if hasDevice {
+			perf := fmt.Sprintf("⚙️ CPU %s %3.0f%% · RAM %s %3.0f%% (%s/%s)",
+				hudBar(cpuPct, 8), cpuPct, hudBar(memPct, 8), memPct, hudBytes(memUsed), hudBytes(memTotal))
+			if loadAvg > 0 {
+				perf += fmt.Sprintf(" · carga %.2f", loadAvg)
+			}
+			for _, ln := range hudWrap(perf, inner) {
+				b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
+			}
+		}
+		for _, ln := range hudWrap(fmt.Sprintf("🧠 %s · ⚙️ %d gorutinas · %d núcleos", hudBytes(heapBytes), goroutines, runtime.NumCPU()), inner) {
+			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
 		}
 		for _, ln := range hudWrap(fmt.Sprintf("⏱ %s · 💬 %d mensajes · ⌨️ %d comandos", formatUptime(time.Since(start)), msgs, cmds), inner) {
 			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
@@ -1051,6 +1090,133 @@ func hudBottom(width int) string {
 		n = 2
 	}
 	return "  ╰" + strings.Repeat("─", n)
+}
+
+// samplePerfLocked refresca una vez por segundo el uso de CPU y RAM del
+// dispositivo (desde /proc en Linux y Termux) y la memoria del proceso. Se
+// llama con h.mu tomado.
+func (h *consoleHUD) samplePerfLocked(now time.Time) {
+	if !h.perfAt.IsZero() && now.Sub(h.perfAt) < time.Second {
+		return
+	}
+	h.perfAt = now
+	h.goroutines = runtime.NumGoroutine()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	h.heapBytes = ms.HeapAlloc
+
+	if total, idle, ok := readCPUTimes(); ok {
+		if h.cpuTotal > 0 && total > h.cpuTotal {
+			dt := float64(total - h.cpuTotal)
+			di := float64(idle - h.cpuIdle)
+			if dt > 0 {
+				h.cpuPct = (dt - di) / dt * 100
+				h.hasDevice = true
+			}
+		}
+		h.cpuTotal, h.cpuIdle = total, idle
+	}
+	if used, total, ok := readMemInfo(); ok {
+		h.memUsed, h.memTotal = used, total
+		h.memPct = float64(used) / float64(total) * 100
+		h.hasDevice = true
+	}
+	if load, ok := readLoadAvg(); ok {
+		h.loadAvg = load
+	}
+}
+
+// readCPUTimes lee los tiempos acumulados de /proc/stat (total e idle).
+func readCPUTimes() (total, idle uint64, ok bool) {
+	data, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return 0, 0, false
+	}
+	line, _, _ := strings.Cut(string(data), "\n")
+	fields := strings.Fields(line)
+	if len(fields) < 5 || fields[0] != "cpu" {
+		return 0, 0, false
+	}
+	for i := 1; i < len(fields); i++ {
+		v, err := strconv.ParseUint(fields[i], 10, 64)
+		if err != nil {
+			return 0, 0, false
+		}
+		total += v
+		if i == 4 || i == 5 { // idle + iowait
+			idle += v
+		}
+	}
+	return total, idle, total > 0
+}
+
+// readMemInfo devuelve la RAM usada y total del dispositivo desde /proc/meminfo.
+func readMemInfo() (used, total uint64, ok bool) {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0, 0, false
+	}
+	var totalKB, availKB uint64
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "MemTotal:":
+			totalKB, _ = strconv.ParseUint(fields[1], 10, 64)
+		case "MemAvailable:":
+			availKB, _ = strconv.ParseUint(fields[1], 10, 64)
+		}
+	}
+	if totalKB == 0 {
+		return 0, 0, false
+	}
+	if availKB > totalKB {
+		availKB = totalKB
+	}
+	return (totalKB - availKB) * 1024, totalKB * 1024, true
+}
+
+func readLoadAvg() (float64, bool) {
+	data, err := os.ReadFile("/proc/loadavg")
+	if err != nil {
+		return 0, false
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(fields[0], 64)
+	return v, err == nil
+}
+
+// hudBar dibuja una barra de progreso de n celdas para un porcentaje.
+func hudBar(pct float64, n int) string {
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	filled := int(math.Round(pct / 100 * float64(n)))
+	if filled > n {
+		filled = n
+	}
+	return strings.Repeat("█", filled) + strings.Repeat("░", n-filled)
+}
+
+func hudBytes(n uint64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := uint64(unit), 0
+	for v := n / unit; v >= unit && exp < 4; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTP"[exp])
 }
 
 var hudSpinFrames = []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
