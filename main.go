@@ -83,13 +83,14 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"golang.org/x/image/draw"
 	"golang.org/x/image/webp"
+	"golang.org/x/term"
 	"google.golang.org/protobuf/proto"
 	_ "modernc.org/sqlite"
 )
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.16.0"
+	botVersion = "1.16.1"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -928,16 +929,26 @@ func (h *consoleHUD) draw() {
 	start := h.start
 	h.mu.Unlock()
 
+	width, inner := hudLayout()
 	var b strings.Builder
 	b.WriteString("\033[H")
-	b.WriteString("  " + clrCyan + "╭─ 🤖 " + clrBold + botName + " v" + botVersion + clrReset + clrCyan + " ──────────────────────────" + clrReset + "\n")
 
+	// Los mensajes van en su propia tarjeta, sin animación: al terminar se
+	// borra y vuelve la pantalla de espera animada.
 	if cur != nil {
-		b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrBold + "💬 mensaje · " + cur.at.Format("15:04:05") + clrReset + "\n")
-		b.WriteString("  " + clrCyan + "│" + clrReset + " 👤 " + cur.from + "\n")
-		b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + "📍 " + cur.chat + " · 🏷️  " + cur.kind + clrReset + "\n")
+		title := "💬 mensaje · " + cur.at.Format("15:04:05")
+		if queued > 0 {
+			title += fmt.Sprintf(" · %d en cola", queued)
+		}
+		b.WriteString(clrCyan + hudTop(title, width) + clrReset + "\n")
+		for _, ln := range hudWrap("👤 "+cur.from, inner) {
+			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrBold + ln + clrReset + "\n")
+		}
+		for _, ln := range hudWrap("📍 "+cur.chat+" · 🏷️ "+cur.kind, inner) {
+			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
+		}
 		b.WriteString("  " + clrCyan + "│" + clrReset + "\n")
-		for _, ln := range hudWrap(cur.text, 46) {
+		for _, ln := range hudWrap(cur.text, inner) {
 			b.WriteString("  " + clrCyan + "│" + clrReset + " " + ln + "\n")
 		}
 		if cur.cmd != "" {
@@ -946,16 +957,11 @@ func (h *consoleHUD) draw() {
 				line += " · args: " + cur.args
 			}
 			b.WriteString("  " + clrCyan + "│" + clrReset + "\n")
-			for _, ln := range hudWrap(line, 46) {
+			for _, ln := range hudWrap(line, inner) {
 				b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrGreen + clrBold + ln + clrReset + "\n")
 			}
 		}
-		b.WriteString("  " + clrCyan + "╰──────────────────────────────────────────" + clrReset + "\n")
-		b.WriteString("  " + clrCyan + hudSpinner(frame) + clrReset + " " + clrDim + "esperando el siguiente mensaje")
-		if queued > 0 {
-			b.WriteString(fmt.Sprintf(" · %d en cola", queued))
-		}
-		b.WriteString(clrReset + "\n")
+		b.WriteString(clrCyan + hudBottom(width) + clrReset + "\n")
 	} else {
 		status := "Conectando con WhatsApp"
 		switch {
@@ -965,14 +971,86 @@ func (h *consoleHUD) draw() {
 			status = "En línea · esperando mensajes"
 		}
 		dots := strings.Repeat("·", frame%4)
+		b.WriteString(clrCyan + hudTop("🤖 "+botName+" v"+botVersion, width) + clrReset + "\n")
 		b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrGreen + clrBold + hudSpinner(frame) + clrReset + " " + status + clrDim + dots + clrReset + "\n")
-		b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrCyan + hudWave(frame, 40) + clrReset + "\n")
-		b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + fmt.Sprintf("⏱ %s · 💬 %d mensajes · ⌨️ %d comandos", formatUptime(time.Since(start)), msgs, cmds) + clrReset + "\n")
-		b.WriteString("  " + clrCyan + "╰──────────────────────────────────────────" + clrReset + "\n")
-		b.WriteString("\n  " + clrDim + "Escribe " + string(prefixes[0]) + "menu en WhatsApp para ver los comandos." + clrReset + "\n")
+		wave := inner - 1
+		if wave > 60 {
+			wave = 60
+		}
+		if wave > 0 {
+			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrCyan + hudWave(frame, wave) + clrReset + "\n")
+		}
+		for _, ln := range hudWrap(fmt.Sprintf("⏱ %s · 💬 %d mensajes · ⌨️ %d comandos", formatUptime(time.Since(start)), msgs, cmds), inner) {
+			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
+		}
+		b.WriteString(clrCyan + hudBottom(width) + clrReset + "\n")
+		b.WriteString("\n")
+		for _, ln := range hudWrap("Escribe "+string(prefixes[0])+"menu en WhatsApp para ver los comandos.", width-2) {
+			b.WriteString("  " + clrDim + ln + clrReset + "\n")
+		}
 	}
 	b.WriteString("\033[J")
 	fmt.Print(b.String())
+}
+
+// hudLayout mide la terminal en cada fotograma para que el marco se adapte al
+// ancho de la pantalla (Termux, PC y ventanas redimensionadas).
+func hudLayout() (width, inner int) {
+	w := 0
+	if fw, _, err := term.GetSize(int(os.Stdout.Fd())); err == nil && fw > 0 {
+		w = fw
+	} else if s := strings.TrimSpace(os.Getenv("COLUMNS")); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			w = n
+		}
+	}
+	if w <= 0 {
+		w = 80
+	}
+	if w < 34 {
+		w = 34
+	}
+	if w > 96 {
+		w = 96
+	}
+	return w, w - 5
+}
+
+// hudRuneCells cuenta las columnas de un carácter: emoji y símbolos anchos
+// ocupan dos; los selectores de variación y el ZWJ, ninguna.
+func hudRuneCells(r rune) int {
+	switch {
+	case r == 0xFE0F || r == 0x200D:
+		return 0
+	case r >= 0x1F000 || (r >= 0x2600 && r <= 0x27BF) || (r >= 0x2B00 && r <= 0x2BFF):
+		return 2
+	}
+	return 1
+}
+
+func hudCells(s string) int {
+	n := 0
+	for _, r := range s {
+		n += hudRuneCells(r)
+	}
+	return n
+}
+
+func hudTop(label string, width int) string {
+	head := "  ╭─ " + label + " "
+	n := width - 1 - hudCells(head)
+	if n < 2 {
+		n = 2
+	}
+	return head + strings.Repeat("─", n)
+}
+
+func hudBottom(width int) string {
+	n := width - 4
+	if n < 2 {
+		n = 2
+	}
+	return "  ╰" + strings.Repeat("─", n)
 }
 
 var hudSpinFrames = []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
@@ -994,28 +1072,44 @@ func hudWave(frame, n int) string {
 // hudWrap parte el texto en líneas de ancho fijo sin cortar palabras si se
 // puede; las palabras gigantes se trocean para no romper el marco.
 func hudWrap(s string, width int) []string {
+	if width < 2 {
+		width = 2
+	}
 	var out []string
 	var line []rune
+	lineW := 0
 	flush := func() {
 		if len(line) > 0 {
 			out = append(out, string(line))
 			line = nil
+			lineW = 0
 		}
 	}
 	for _, word := range strings.Fields(s) {
-		r := []rune(word)
-		if len(line) > 0 && len(line)+1+len(r) > width {
+		wordW := hudCells(word)
+		if lineW > 0 && lineW+1+wordW > width {
 			flush()
 		}
-		for len(r) > width {
-			flush()
-			out = append(out, string(r[:width]))
-			r = r[width:]
+		if wordW > width {
+			for _, r := range word {
+				rw := hudRuneCells(r)
+				if lineW+rw > width && lineW > 0 {
+					flush()
+				}
+				line = append(line, r)
+				lineW += rw
+				if lineW >= width {
+					flush()
+				}
+			}
+			continue
 		}
-		if len(line) > 0 {
+		if lineW > 0 {
 			line = append(line, ' ')
+			lineW++
 		}
-		line = append(line, r...)
+		line = append(line, []rune(word)...)
+		lineW += wordW
 	}
 	flush()
 	if len(out) == 0 {
