@@ -90,7 +90,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.16.2"
+	botVersion = "1.16.3"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -4823,6 +4823,50 @@ func richBizNodes() *[]waBinary.Node {
 	return &nodes
 }
 
+// richViewText, richViewCode y richViewTable arman los view models GenAI que
+// van dentro del unifiedResponse, con la misma forma que usa Baileys.
+func richViewText(text string) map[string]any {
+	return map[string]any{"view_model": map[string]any{
+		"__typename": "GenAISingleLayoutViewModel",
+		"primitive": map[string]any{
+			"__typename": "GenAIMarkdownTextUXPrimitive",
+			"text":       text,
+		},
+	}}
+}
+
+func richViewCode(language string, blocks []any) map[string]any {
+	return map[string]any{"view_model": map[string]any{
+		"__typename": "GenAISingleLayoutViewModel",
+		"primitive": map[string]any{
+			"__typename":  "GenAICodeUXPrimitive",
+			"language":    language,
+			"code_blocks": blocks,
+		},
+	}}
+}
+
+func richViewTable(rows []any) map[string]any {
+	return map[string]any{"view_model": map[string]any{
+		"__typename": "GenAISingleLayoutViewModel",
+		"primitive": map[string]any{
+			"__typename": "GenATableUXPrimitive",
+			"rows":       rows,
+		},
+	}}
+}
+
+// richUnified arma el unifiedResponse: base64 del JSON con response_id y las
+// secciones, igual que la fork de Baileys.
+func richUnified(sections []any) *waAICommon.AIRichResponseUnifiedResponse {
+	payload := map[string]any{
+		"response_id": "botgo-" + strconv.FormatInt(time.Now().UnixNano(), 36),
+		"sections":    sections,
+	}
+	data, _ := json.Marshal(payload)
+	return &waAICommon.AIRichResponseUnifiedResponse{Data: []byte(base64.StdEncoding.EncodeToString(data))}
+}
+
 // richBotMessage envuelve un richResponseMessage como mensaje de bot, que es
 // como lo manda Meta AI (y la fork de Baileys): botForwardedMessage + metadata.
 func richBotMessage(inner *waE2E.AIRichResponseMessage) *waE2E.Message {
@@ -4840,7 +4884,8 @@ func richBotMessage(inner *waE2E.AIRichResponseMessage) *waE2E.Message {
 			DeviceListMetadata:        &waE2E.DeviceListMetadata{},
 			DeviceListMetadataVersion: proto.Int32(2),
 			BotMetadata: &waAICommon.BotMetadata{
-				MessageDisclaimerText: proto.String("BotGo · respuesta AI"),
+				MessageDisclaimerText:       proto.String("BotGo · respuesta AI"),
+				RichResponseSourcesMetadata: &waAICommon.BotSourcesMetadata{},
 			},
 		},
 		BotForwardedMessage: &waE2E.FutureProofMessage{
@@ -4885,44 +4930,57 @@ func richAIRich(c *msgCtx) *waE2E.Message {
 			},
 		},
 	}
+	sections := []any{
+		richViewText("**AI rich** es el formato de las respuestas de Meta AI: texto, código, tablas y fórmulas en una sola burbuja."),
+		richViewCode("go", []any{
+			map[string]any{"content": "func main() {", "type": "KEYWORD"},
+			map[string]any{"content": "\tfmt.Println(\"hola\")", "type": "DEFAULT"},
+			map[string]any{"content": "}", "type": "KEYWORD"},
+		}),
+		richViewTable([]any{
+			map[string]any{"is_header": true, "cells": []string{"Tipo", "Soporte"}},
+			map[string]any{"is_header": false, "cells": []string{"Texto", "Sí"}},
+			map[string]any{"is_header": false, "cells": []string{"Tabla", "Sí"}},
+		}),
+		richViewText("E = mc²"),
+	}
 	return richBotMessage(&waE2E.AIRichResponseMessage{
-		MessageType: waAICommonDeprecated.AIRichResponseMessageType_AI_RICH_RESPONSE_TYPE_STANDARD.Enum(),
-		Submessages: []*waAICommonDeprecated.AIRichResponseSubMessage{text, code, table, latex},
+		MessageType:     waAICommonDeprecated.AIRichResponseMessageType_AI_RICH_RESPONSE_TYPE_STANDARD.Enum(),
+		Submessages:     []*waAICommonDeprecated.AIRichResponseSubMessage{text, code, table, latex},
+		UnifiedResponse: richUnified(sections),
 	})
 }
 
-// richA2UI manda el JSON de view models que usa el richResponse de Meta AI
-// (la base del A2UI: la app pinta la tarjeta a partir del JSON, no del texto).
+// richA2UI manda las dos caras del richResponse de Meta AI: los submessages y
+// el JSON de view models (A2UI) en base64 dentro del unifiedResponse.
 func richA2UI(c *msgCtx) *waE2E.Message {
-	payload := map[string]any{
-		"response_id": "botgo-a2ui",
-		"sections": []any{
-			map[string]any{"view_model": map[string]any{
-				"__typename": "GenAISingleLayoutViewModel",
-				"primitive": map[string]any{
-					"__typename": "GenAIMarkdownTextUXPrimitive",
-					"text":       "## A2UI\nTarjeta generada con **view models**: el cliente dibuja el contenido desde este JSON.",
-				},
-			}},
-			map[string]any{"view_model": map[string]any{
-				"__typename": "GenAISingleLayoutViewModel",
-				"primitive": map[string]any{
-					"__typename": "GenATableUXPrimitive",
-					"rows": []any{
-						map[string]any{"cells": []string{"Campo", "Valor"}, "is_header": true},
-						map[string]any{"cells": []string{"Tipo", "A2UI / GenAI"}},
-						map[string]any{"cells": []string{"Origen", "#rich 11"}},
-					},
-				},
-			}},
+	sections := []any{
+		richViewText("## A2UI\nTarjeta generada con **view models**: el cliente dibuja el contenido desde este JSON."),
+		richViewTable([]any{
+			map[string]any{"is_header": true, "cells": []string{"Campo", "Valor"}},
+			map[string]any{"is_header": false, "cells": []string{"Tipo", "A2UI / GenAI"}},
+			map[string]any{"is_header": false, "cells": []string{"Origen", "#rich 11"}},
+		}),
+	}
+	text := &waAICommonDeprecated.AIRichResponseSubMessage{
+		MessageType: waAICommonDeprecated.AIRichResponseSubMessageType_AI_RICH_RESPONSE_TEXT.Enum(),
+		MessageText: proto.String("## A2UI\nTarjeta generada con **view models**: el cliente dibuja el contenido desde este JSON."),
+	}
+	table := &waAICommonDeprecated.AIRichResponseSubMessage{
+		MessageType: waAICommonDeprecated.AIRichResponseSubMessageType_AI_RICH_RESPONSE_TABLE.Enum(),
+		TableMetadata: &waAICommonDeprecated.AIRichResponseTableMetadata{
+			Title: proto.String("A2UI"),
+			Rows: []*waAICommonDeprecated.AIRichResponseTableMetadata_AIRichResponseTableRow{
+				{Items: []string{"Campo", "Valor"}, IsHeading: proto.Bool(true)},
+				{Items: []string{"Tipo", "A2UI / GenAI"}},
+				{Items: []string{"Origen", "#rich 11"}},
+			},
 		},
 	}
-	data, _ := json.Marshal(payload)
-	// El unifiedResponse va en base64 del JSON, como lo manda Meta AI.
-	b64 := base64.StdEncoding.EncodeToString(data)
 	return richBotMessage(&waE2E.AIRichResponseMessage{
 		MessageType:     waAICommonDeprecated.AIRichResponseMessageType_AI_RICH_RESPONSE_TYPE_STANDARD.Enum(),
-		UnifiedResponse: &waAICommon.AIRichResponseUnifiedResponse{Data: []byte(b64)},
+		Submessages:     []*waAICommonDeprecated.AIRichResponseSubMessage{text, table},
+		UnifiedResponse: richUnified(sections),
 	})
 }
 

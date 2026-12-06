@@ -174,8 +174,8 @@ ejemplo, con el protobuf real de WhatsApp:
 | 7 | plantilla | `TemplateMessage` con título, contenido, pie y botón |
 | 8 | encuesta | `PollCreationMessage` con tres opciones |
 | 9 | evento | `EventMessage` con fecha, recordatorio e invitados |
-| 10 | airich | `AIRichResponseMessage` con texto, código, tabla y LaTeX |
-| 11 | a2ui | `richResponse` con view models GenAI (A2UI) en JSON |
+| 10 | airich | `AIRichResponseMessage` con submessages (texto, código, tabla y LaTeX) y `unifiedResponse` en base64 |
+| 11 | a2ui | `richResponse` con submessages y view models GenAI (A2UI) en el `unifiedResponse` base64 |
 | 12 | contacto | `ContactMessage` con la tarjeta vCard del bot |
 | 13 | ubicacion | `LocationMessage` con nombre, dirección y enlace al mapa |
 
