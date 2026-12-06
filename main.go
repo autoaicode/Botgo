@@ -88,7 +88,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.14.2"
+	botVersion = "1.15.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -318,6 +318,7 @@ func main() {
 		}
 	} else {
 		fmt.Printf("📱 Sesión encontrada (%s) en %s. Reconectando...\n", client.Store.ID.User, dbPath)
+		hud.activate()
 		if err := client.Connect(); err != nil {
 			fatal("no se pudo conectar con WhatsApp: %v", err)
 		}
@@ -333,6 +334,7 @@ func main() {
 
 	close(jobs)
 	client.Disconnect()
+	hud.shutdown()
 	fmt.Println("\n👋 Bot detenido.")
 }
 
@@ -731,12 +733,302 @@ func requestPairingCode(ctx context.Context, client *whatsmeow.Client, number st
 	return nil
 }
 
+// ─────────────────────── Consola animada ───────────────────────
+
+// Códigos ANSI de la consola animada. Solo se usan cuando la salida es una
+// terminal de verdad (Termux, PC); con nohup o un servicio queda el log plano.
+const (
+	clrReset  = "\033[0m"
+	clrBold   = "\033[1m"
+	clrDim    = "\033[2m"
+	clrCyan   = "\033[36m"
+	clrGreen  = "\033[32m"
+	clrYellow = "\033[33m"
+)
+
+type hudEntry struct {
+	id    string
+	at    time.Time
+	from  string
+	chat  string
+	kind  string
+	text  string
+	cmd   string
+	args  string
+	until time.Time
+}
+
+// consoleHUD pinta la pantalla: animación al conectar, una tarjeta por mensaje
+// (se borra sola y pasa al siguiente) y una animación de espera cuando no hay
+// nada. Mantiene una cola corta para no perder mensajes en ráfaga.
+type consoleHUD struct {
+	mu          sync.Mutex
+	enabled     bool
+	active      bool
+	start       time.Time
+	connected   bool
+	connectedAt time.Time
+	frame       int
+	msgs        int
+	cmds        int
+	cur         *hudEntry
+	queue       []*hudEntry
+	stop        chan struct{}
+}
+
+var hud = newConsoleHUD()
+
+func newConsoleHUD() *consoleHUD {
+	h := &consoleHUD{start: time.Now(), stop: make(chan struct{})}
+	h.enabled = stdoutIsTTY() && !strings.EqualFold(envOr("CONSOLE_ANIM", "on"), "off")
+	return h
+}
+
+func stdoutIsTTY() bool {
+	fi, err := os.Stdout.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+func (h *consoleHUD) isActive() bool {
+	if h == nil || !h.enabled {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.active
+}
+
+// activate limpia la consola y arranca el bucle de dibujo. Es idempotente.
+func (h *consoleHUD) activate() {
+	if h == nil || !h.enabled {
+		return
+	}
+	h.mu.Lock()
+	if h.active {
+		h.mu.Unlock()
+		return
+	}
+	h.active = true
+	h.mu.Unlock()
+	fmt.Print("\033[2J\033[H")
+	go h.loop()
+}
+
+func (h *consoleHUD) loop() {
+	t := time.NewTicker(120 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			h.draw()
+		case <-h.stop:
+			return
+		}
+	}
+}
+
+func (h *consoleHUD) shutdown() {
+	if h == nil || !h.enabled {
+		return
+	}
+	h.mu.Lock()
+	if !h.active {
+		h.mu.Unlock()
+		return
+	}
+	h.active = false
+	h.mu.Unlock()
+	close(h.stop)
+	fmt.Print("\033[J\n")
+}
+
+// setOnline marca la conexión: primero el aviso de conectado y luego la espera.
+func (h *consoleHUD) setOnline() {
+	if h == nil || !h.enabled {
+		fmt.Println("✅ Conectado a WhatsApp.")
+		return
+	}
+	h.activate()
+	h.mu.Lock()
+	h.connected = true
+	h.connectedAt = time.Now()
+	h.mu.Unlock()
+}
+
+func (h *consoleHUD) logMessage(id, from, chat, kind, text string) {
+	if h == nil || !h.enabled {
+		return
+	}
+	e := &hudEntry{id: id, at: time.Now(), from: from, chat: chat, kind: kind, text: text}
+	h.mu.Lock()
+	h.msgs++
+	if h.cur == nil {
+		h.cur = e
+		h.cur.until = time.Now().Add(4 * time.Second)
+	} else {
+		h.queue = append(h.queue, e)
+		if len(h.queue) > 12 {
+			h.queue = h.queue[1:]
+		}
+	}
+	h.mu.Unlock()
+}
+
+// logCommand completa la tarjeta del mensaje que ejecutó el comando.
+func (h *consoleHUD) logCommand(id, cmd, args string) {
+	if h == nil || !h.enabled {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.cmds++
+	if h.cur != nil && h.cur.id == id {
+		h.cur.cmd, h.cur.args = cmd, args
+		return
+	}
+	for _, e := range h.queue {
+		if e.id == id {
+			e.cmd, e.args = cmd, args
+			return
+		}
+	}
+}
+
+// draw compone el fotograma completo y lo escribe de una vez (sin parpadeo).
+func (h *consoleHUD) draw() {
+	h.mu.Lock()
+	if !h.active {
+		h.mu.Unlock()
+		return
+	}
+	h.frame++
+	frame := h.frame
+	now := time.Now()
+	if h.cur != nil && now.After(h.cur.until) {
+		h.cur = nil
+	}
+	if h.cur == nil && len(h.queue) > 0 {
+		h.cur = h.queue[0]
+		h.queue = h.queue[1:]
+		ttl := 4 * time.Second
+		if len(h.queue) > 3 {
+			ttl = 2500 * time.Millisecond
+		}
+		h.cur.until = now.Add(ttl)
+	}
+	cur := h.cur
+	connected := h.connected
+	justConnected := connected && now.Sub(h.connectedAt) < 3*time.Second
+	msgs, cmds := h.msgs, h.cmds
+	queued := len(h.queue)
+	start := h.start
+	h.mu.Unlock()
+
+	var b strings.Builder
+	b.WriteString("\033[H")
+	b.WriteString("  " + clrCyan + "╭─ 🤖 " + clrBold + botName + " v" + botVersion + clrReset + clrCyan + " ──────────────────────────" + clrReset + "\n")
+
+	if cur != nil {
+		b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrBold + "💬 mensaje · " + cur.at.Format("15:04:05") + clrReset + "\n")
+		b.WriteString("  " + clrCyan + "│" + clrReset + " 👤 " + cur.from + "\n")
+		b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + "📍 " + cur.chat + " · 🏷️  " + cur.kind + clrReset + "\n")
+		b.WriteString("  " + clrCyan + "│" + clrReset + "\n")
+		for _, ln := range hudWrap(cur.text, 46) {
+			b.WriteString("  " + clrCyan + "│" + clrReset + " " + ln + "\n")
+		}
+		if cur.cmd != "" {
+			line := "⌨️  comando " + cur.cmd
+			if cur.args != "" {
+				line += " · args: " + cur.args
+			}
+			b.WriteString("  " + clrCyan + "│" + clrReset + "\n")
+			for _, ln := range hudWrap(line, 46) {
+				b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrGreen + clrBold + ln + clrReset + "\n")
+			}
+		}
+		b.WriteString("  " + clrCyan + "╰──────────────────────────────────────────" + clrReset + "\n")
+		b.WriteString("  " + clrCyan + hudSpinner(frame) + clrReset + " " + clrDim + "esperando el siguiente mensaje")
+		if queued > 0 {
+			b.WriteString(fmt.Sprintf(" · %d en cola", queued))
+		}
+		b.WriteString(clrReset + "\n")
+	} else {
+		status := "Conectando con WhatsApp"
+		switch {
+		case justConnected:
+			status = "✅ Conectado a WhatsApp"
+		case connected:
+			status = "En línea · esperando mensajes"
+		}
+		dots := strings.Repeat("·", frame%4)
+		b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrGreen + clrBold + hudSpinner(frame) + clrReset + " " + status + clrDim + dots + clrReset + "\n")
+		b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrCyan + hudWave(frame, 40) + clrReset + "\n")
+		b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + fmt.Sprintf("⏱ %s · 💬 %d mensajes · ⌨️ %d comandos", formatUptime(time.Since(start)), msgs, cmds) + clrReset + "\n")
+		b.WriteString("  " + clrCyan + "╰──────────────────────────────────────────" + clrReset + "\n")
+		b.WriteString("\n  " + clrDim + "Escribe " + string(prefixes[0]) + "menu en WhatsApp para ver los comandos." + clrReset + "\n")
+	}
+	b.WriteString("\033[J")
+	fmt.Print(b.String())
+}
+
+var hudSpinFrames = []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+
+func hudSpinner(frame int) string {
+	return string(hudSpinFrames[frame%len(hudSpinFrames)])
+}
+
+// hudWave dibuja una onda que se desplaza en cada fotograma.
+func hudWave(frame, n int) string {
+	pat := []rune("▁▂▃▄▅▆▇█▇▆▅▄▃▂▁")
+	out := make([]rune, n)
+	for i := range out {
+		out[i] = pat[(frame+i)%len(pat)]
+	}
+	return string(out)
+}
+
+// hudWrap parte el texto en líneas de ancho fijo sin cortar palabras si se
+// puede; las palabras gigantes se trocean para no romper el marco.
+func hudWrap(s string, width int) []string {
+	var out []string
+	var line []rune
+	flush := func() {
+		if len(line) > 0 {
+			out = append(out, string(line))
+			line = nil
+		}
+	}
+	for _, word := range strings.Fields(s) {
+		r := []rune(word)
+		if len(line) > 0 && len(line)+1+len(r) > width {
+			flush()
+		}
+		for len(r) > width {
+			flush()
+			out = append(out, string(r[:width]))
+			r = r[width:]
+		}
+		if len(line) > 0 {
+			line = append(line, ' ')
+		}
+		line = append(line, r...)
+	}
+	flush()
+	if len(out) == 0 {
+		out = append(out, "—")
+	}
+	return out
+}
+
 // ─────────────────────────── Eventos ───────────────────────────
 
 func (app *App) onEvent(evt any) {
 	switch v := evt.(type) {
 	case *events.Connected:
-		fmt.Println("✅ Conectado a WhatsApp.")
+		hud.setOnline()
 
 	case *events.Message:
 		if m := v.Message; m != nil {
@@ -9005,6 +9297,10 @@ func logIncoming(info types.MessageInfo, m *waE2E.Message) {
 	if strings.TrimSpace(preview) == "" {
 		preview = "—"
 	}
+	if hud.isActive() {
+		hud.logMessage(string(info.ID), from, chat, messageKindLabel(m), oneLine(preview, 400))
+		return
+	}
 	fmt.Printf("💬 %s · 👤 %s · %s · %s: %q\n",
 		time.Now().Format("15:04:05"), from, chat, messageKindLabel(m), oneLine(preview, 150))
 }
@@ -9018,6 +9314,10 @@ func logCommand(c *msgCtx) {
 	args := c.args
 	if args == "" {
 		args = "—"
+	}
+	if hud.isActive() {
+		hud.logCommand(string(c.info.ID), c.cmd, oneLine(args, 200))
+		return
 	}
 	fmt.Printf("⌨️  %s · 👤 %s · %s · comando %q · args: %s\n",
 		time.Now().Format("15:04:05"), from, c.chatKey, c.cmd, oneLine(args, 120))
