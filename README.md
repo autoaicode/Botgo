@@ -179,10 +179,13 @@ ejemplo, con el protobuf real de WhatsApp:
 | 12 | contacto | `ContactMessage` con la tarjeta vCard del bot |
 | 13 | ubicacion | `LocationMessage` con nombre, dirección y enlace al mapa |
 
-Los tipos AI rich, A2UI y carrusel son los que usa Meta AI: WhatsApp los pinta según su versión
-y el tipo de cuenta, así que en un cliente viejo la burbuja puede no aparecer. El resto
-(formatos, botones, listas, plantilla, encuesta, evento, contacto y ubicación) se comporta como
-un mensaje normal del bot.
+Los tipos 3–7, 10 y 11 (botones, lista, interactivo, carrusel, plantilla, AI rich y A2UI)
+no los acepta WhatsApp desde una cuenta normal: solo salen por la API de WhatsApp Business o
+Meta AI, y el servidor contesta `405` (tipo no permitido) o `479` (stanza inválida). Cuando eso
+pasa, `.rich` manda el mismo contenido en texto en vez de dejar el error. El 8 (encuesta), el 9
+(evento), el 12 (contacto) y el 13 (ubicación) también traen su versión en texto como respaldo
+por si el chat o la versión del cliente no los admite. En una cuenta Business los mensajes
+reales sí se envían.
 
 #### `.device`: de qué dispositivo viene el mensaje
 

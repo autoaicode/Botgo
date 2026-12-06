@@ -88,7 +88,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.14.1"
+	botVersion = "1.14.2"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -3990,25 +3990,39 @@ type richDemo struct {
 	name  string
 	desc  string
 	build func(c *msgCtx) *waE2E.Message
+	// fallback es el texto que se manda si WhatsApp rechaza el tipo (405 o
+	// 479): botones, listas, plantillas, interactivos, carrusel, AI rich y
+	// A2UI solo los acepta la API oficial de WhatsApp Business / Meta AI.
+	fallback string
 }
 
 // richDemos es el catálogo de .rich: uno por cada tipo de mensaje "rico" que
 // entiende WhatsApp (formatos, botones, listas, carrusel, plantillas, eventos,
 // AI rich y A2UI). Se elige por número o por nombre.
 var richDemos = []richDemo{
-	{1, "formatos", "Formatos de texto", "negrita, cursiva, tachado, mono, cita y listas", richFormatos},
-	{2, "vista", "Vista previa de enlace", "texto extendido con título y descripción propios", richVistaPrevia},
-	{3, "botones", "Botones clásicos", "ButtonsMessage con 3 respuestas rápidas", richBotones},
-	{4, "lista", "Lista de opciones", "ListMessage con secciones y filas", richLista},
-	{5, "interactivo", "Botones interactivos", "InteractiveMessage + NativeFlow", richInteractivo},
-	{6, "carrusel", "Carrusel de tarjetas", "InteractiveMessage con varias tarjetas", richCarrusel},
-	{7, "plantilla", "Plantilla", "TemplateMessage con título, texto, pie y botón", richPlantilla},
-	{8, "encuesta", "Encuesta", "PollCreationMessage con 3 opciones", richEncuesta},
-	{9, "evento", "Evento", "EventMessage con fecha, recordatorio e invitados", richEvento},
-	{10, "airich", "AI rich", "AIRichResponseMessage con texto, código, tabla y LaTeX", richAIRich},
-	{11, "a2ui", "A2UI / tarjeta AI", "richResponse con view models (GenAI) en JSON", richA2UI},
-	{12, "contacto", "Contacto", "ContactMessage con la tarjeta vCard", richContacto},
-	{13, "ubicacion", "Ubicación", "LocationMessage con nombre, dirección y mapa", richUbicacion},
+	{num: 1, key: "formatos", name: "Formatos de texto", desc: "negrita, cursiva, tachado, mono, cita y listas", build: richFormatos},
+	{num: 2, key: "vista", name: "Vista previa de enlace", desc: "texto extendido con título y descripción propios", build: richVistaPrevia},
+	{num: 3, key: "botones", name: "Botones clásicos", desc: "ButtonsMessage con 3 respuestas rápidas", build: richBotones,
+		fallback: "🎛️ *Botones clásicos* (en texto)\n\nWhatsApp no deja enviar botones desde una cuenta normal. Responde con el número:\n*1.* Opción A\n*2.* Opción B\n*3.* Opción C"},
+	{num: 4, key: "lista", name: "Lista de opciones", desc: "ListMessage con secciones y filas", build: richLista,
+		fallback: "📋 *Lista de opciones* (en texto)\n\n*Sección uno*\n• Primera fila — Descripción de la primera\n• Segunda fila — Descripción de la segunda\n\n*Sección dos*\n• Tercera fila — Descripción de la tercera\n• Cuarta fila — Descripción de la cuarta"},
+	{num: 5, key: "interactivo", name: "Botones interactivos", desc: "InteractiveMessage + NativeFlow", build: richInteractivo,
+		fallback: "🧩 *Botones interactivos* (en texto)\n\nWhatsApp no deja enviar botones NativeFlow desde una cuenta normal. Responde *1* para Sí, *2* para No o *3* para Ver más."},
+	{num: 6, key: "carrusel", name: "Carrusel de tarjetas", desc: "InteractiveMessage con varias tarjetas", build: richCarrusel,
+		fallback: "🎠 *Carrusel* (en texto)\n\n*1. Tarjeta 1* — Se desliza en horizontal.\n*2. Tarjeta 2* — Cada tarjeta puede tener su propio botón.\n*3. Tarjeta 3* — Hasta diez tarjetas por carrusel."},
+	{num: 7, key: "plantilla", name: "Plantilla", desc: "TemplateMessage con título, texto, pie y botón", build: richPlantilla,
+		fallback: "📄 *Plantilla* (en texto)\n\n*Título:* Plantilla\nPlantilla con título, contenido y pie, más un botón de respuesta rápida.\n\n_El TemplateMessage real solo sale desde WhatsApp Business API._"},
+	{num: 8, key: "encuesta", name: "Encuesta", desc: "PollCreationMessage con 3 opciones", build: richEncuesta,
+		fallback: "📊 *¿Qué tipo de mensaje te gustó más?*\n\n1. Botones\n2. Carrusel\n3. AI rich\n\n_No pude crear la encuesta nativa en este chat; responde con el número._"},
+	{num: 9, key: "evento", name: "Evento", desc: "EventMessage con fecha, recordatorio e invitados", build: richEvento,
+		fallback: "📅 *Reunión de prueba*\n\nEvento creado con #rich 9: WhatsApp lo muestra con fecha, recordatorio y botón de asistir.\n\n_No pude crear el evento nativo en este chat._"},
+	{num: 10, key: "airich", name: "AI rich", desc: "AIRichResponseMessage con texto, código, tabla y LaTeX", build: richAIRich,
+		fallback: "🤖 *AI rich* (en texto)\n\nEl formato de las respuestas de Meta AI: texto, código, tablas y fórmulas en una sola burbuja.\n\n```go\nfunc main() {\n\tfmt.Println(\"hola\")\n}\n```\n\n*Tipos*\n• Texto — sí\n• Tabla — sí\n\n_E = mc²_"},
+	{num: 11, key: "a2ui", name: "A2UI / tarjeta AI", desc: "richResponse con view models (GenAI) en JSON", build: richA2UI,
+		fallback: "🧱 *A2UI* (en texto)\n\nTarjeta generada con *view models*: el cliente dibuja el contenido desde un JSON.\n\n• Tipo: A2UI / GenAI\n• Origen: #rich 11\n\n_El richResponse real solo lo pinta Meta AI._"},
+	{num: 12, key: "contacto", name: "Contacto", desc: "ContactMessage con la tarjeta vCard", build: richContacto},
+	{num: 13, key: "ubicacion", name: "Ubicación", desc: "LocationMessage con nombre, dirección y mapa", build: richUbicacion,
+		fallback: "📍 *Bogotá*\nPlaza de Bolívar, Bogotá, Colombia\nhttps://maps.google.com/?q=4.7110,-74.0721\n\n_No pude enviar la tarjeta de ubicación en este chat._"},
 }
 
 func (c *msgCtx) cmdRich() {
@@ -4028,7 +4042,7 @@ func (c *msgCtx) cmdRich() {
 		c.reply(fmt.Sprintf("❓ No existe *rich %s*.\n\n%s", arg, c.richMenuText()))
 		return
 	}
-	c.sendRichMsg(demo.build(c))
+	c.sendRichMsg(demo, demo.build(c))
 }
 
 func (c *msgCtx) richMenuText() string {
@@ -4040,11 +4054,11 @@ func (c *msgCtx) richMenuText() string {
 	}
 	fmt.Fprintf(&sb, "\nUso: %srich <número|nombre>\n", p)
 	fmt.Fprintf(&sb, "Ejemplo: %srich 1   ·   %srich carrusel\n\n", p, p)
-	sb.WriteString("Los tipos nuevos (AI rich, A2UI, carrusel) los pinta WhatsApp según su versión; si un cliente viejo no los entiende, el mensaje queda sin burbuja o como texto plano.")
+	sb.WriteString("Los tipos 3–7, 10 y 11 los suele rechazar WhatsApp en cuentas normales: solo los acepta la API de WhatsApp Business o Meta AI. Si eso pasa, te mando el mismo contenido en texto.")
 	return sb.String()
 }
 
-func (c *msgCtx) sendRichMsg(msg *waE2E.Message) {
+func (c *msgCtx) sendRichMsg(demo *richDemo, msg *waE2E.Message) {
 	if msg == nil || !repliableChat(c.chat) {
 		return
 	}
@@ -4052,8 +4066,29 @@ func (c *msgCtx) sendRichMsg(msg *waE2E.Message) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if _, err := c.client.SendMessage(ctx, c.chat, msg); err != nil {
+		fmt.Printf("⚠️  rich %d (%s): %v\n", demo.num, demo.key, err)
+		if hint := richSendHint(err.Error()); hint != "" {
+			if demo.fallback != "" {
+				c.reply(demo.fallback + "\n\n" + hint)
+			} else {
+				c.reply(hint)
+			}
+			return
+		}
 		c.reply("❌ No pude enviar el mensaje rich: " + err.Error())
 	}
+}
+
+// richSendHint traduce los rechazos típicos de WhatsApp: 405 es un tipo que
+// solo admite Business API y 479 una stanza inválida/no permitida.
+func richSendHint(errText string) string {
+	switch {
+	case strings.Contains(errText, "405"):
+		return "⚠️ WhatsApp rechazó este tipo (405): los botones, listas, plantillas y carruseles solo se envían desde la API oficial de WhatsApp Business, no desde una cuenta normal."
+	case strings.Contains(errText, "479"):
+		return "⚠️ WhatsApp rechazó el mensaje (479, stanza inválida): este formato no se puede enviar desde una cuenta normal; solo lo acepta WhatsApp Business o Meta AI."
+	}
+	return ""
 }
 
 func richFormatos(c *msgCtx) *waE2E.Message {
