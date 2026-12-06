@@ -67,6 +67,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -91,7 +92,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.19.0"
+	botVersion = "1.20.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -105,8 +106,15 @@ const (
 	queueSize   = 512
 
 	// Retraso humano antes de contestar (aleatorio entre estos dos valores).
+	// En Termux no se aplica: ahí manda el modo adaptativo por carga.
 	minReplyDelay = 2 * time.Second
 	maxReplyDelay = 5 * time.Second
+
+	// Modo adaptativo de Termux: por debajo de 50 % de carga no hay espera ni
+	// cola; desde ahí la espera crece hasta 3 s con el teléfono al 100 %.
+	termuxFreeLoad = 50.0
+	termuxMaxDelay = 3 * time.Second
+	termuxMaxSlots = 16
 
 	sessionDir = "sessions"
 
@@ -243,6 +251,9 @@ func main() {
 	}
 
 	printBootBanner()
+	if isTermux() {
+		fmt.Println("🌊 Modo adaptativo: respuesta inmediata y comandos en paralelo hasta 50% de carga; después, hasta 3 s de espera.")
+	}
 
 	if runtime.GOOS == "android" {
 		fmt.Println("📱 Termux detectado. Para dejarlo encendido: `termux-wake-lock` (y desactiva la optimización de batería para Termux).")
@@ -1032,6 +1043,12 @@ func (h *consoleHUD) draw() {
 				b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
 			}
 		}
+		if isTermux() {
+			load := termuxLoad()
+			for _, ln := range hudWrap(fmt.Sprintf("🌊 Carga %.0f%% · %s", load, termuxPaceLabel(load)), inner) {
+				b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrPink + ln + clrReset + "\n")
+			}
+		}
 		for _, ln := range hudWrap(fmt.Sprintf("🧠 %s · ⚙️ %d gorutinas · %d núcleos", hudBytes(heapBytes), goroutines, runtime.NumCPU()), inner) {
 			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
 		}
@@ -1401,6 +1418,12 @@ func (app *App) onEvent(evt any) {
 		if logMessages && !v.Info.IsFromMe {
 			logIncoming(v.Info, v.Message)
 		}
+		// En Termux no hay cola fija: cada mensaje sale en su propia goroutine
+		// y el modo adaptativo decide la espera según la carga del teléfono.
+		if isTermux() {
+			go app.runAdaptive(v)
+			return
+		}
 		select {
 		case jobs <- v:
 		case <-time.After(time.Second):
@@ -1423,8 +1446,10 @@ func (app *App) onEvent(evt any) {
 }
 
 // startWorkers limita la concurrencia: ninguna ráfaga de mensajes puede crear
-// goroutines sin control ni tumbar la memoria del bot.
+// goroutines sin control ni tumbar la memoria del bot. En Termux esto no se
+// usa: el modo adaptativo atiende cada mensaje aparte según la carga.
 func startWorkers(app *App) {
+	startTermuxLoad()
 	jobs = make(chan *events.Message, queueSize)
 	for range workerCount {
 		go func() {
@@ -1441,6 +1466,189 @@ func startWorkers(app *App) {
 			}
 		}()
 	}
+}
+
+// ─────────────────── Modo adaptativo de Termux ───────────────────
+//
+// La velocidad depende de la carga del teléfono: con 50 % o menos no hay
+// espera artificial ni cola y varios comandos corren a la vez; al pasar de
+// 50 % se suma una espera proporcional (máximo 3 s con la carga al 100 %) y se
+// reduce la concurrencia. La espera total nunca supera los 3 s.
+
+var (
+	termuxLoadX10  int64
+	termuxLoadOnce sync.Once
+	termuxGate     adaptiveGate
+)
+
+// isTermux detecta Termux por sus variables y por el binario android.
+func isTermux() bool {
+	return runtime.GOOS == "android" ||
+		os.Getenv("TERMUX_VERSION") != "" ||
+		strings.Contains(os.Getenv("PREFIX"), "com.termux")
+}
+
+// startTermuxLoad arranca el muestreo de carga cada segundo (solo Termux).
+func startTermuxLoad() {
+	if !isTermux() {
+		return
+	}
+	termuxLoadOnce.Do(func() { go termuxLoadLoop() })
+}
+
+func termuxLoadLoop() {
+	lastTotal, lastIdle, lastOK := readCPUTimes()
+	for range time.Tick(time.Second) {
+		total, idle, ok := readCPUTimes()
+		load := 0.0
+		if ok && lastOK && total > lastTotal {
+			dt := float64(total - lastTotal)
+			load = (dt - float64(idle-lastIdle)) / dt * 100
+		}
+		if ok {
+			lastTotal, lastIdle, lastOK = total, idle, true
+		}
+		// También cuenta la carga media normalizada por núcleo.
+		if la, ok := readLoadAvg(); ok && runtime.NumCPU() > 0 {
+			if norm := la / float64(runtime.NumCPU()) * 100; norm > load {
+				load = norm
+			}
+		}
+		if load < 0 {
+			load = 0
+		}
+		if load > 100 {
+			load = 100
+		}
+		atomic.StoreInt64(&termuxLoadX10, int64(math.Round(load*10)))
+	}
+}
+
+// termuxLoad devuelve la carga actual del teléfono (0 a 100).
+func termuxLoad() float64 {
+	load := float64(atomic.LoadInt64(&termuxLoadX10)) / 10
+	if load < 0 {
+		return 0
+	}
+	if load > 100 {
+		return 100
+	}
+	return load
+}
+
+// adaptiveDelay calcula la espera: 0 hasta 50 % y hasta 3 s al 100 %.
+func adaptiveDelay(load float64) time.Duration {
+	if load <= termuxFreeLoad {
+		return 0
+	}
+	frac := (load - termuxFreeLoad) / (100 - termuxFreeLoad)
+	if frac > 1 {
+		frac = 1
+	}
+	return time.Duration(frac * float64(termuxMaxDelay))
+}
+
+// adaptiveSlots calcula cuántos comandos corren juntos; 0 significa sin límite.
+func adaptiveSlots(load float64) int {
+	if load <= termuxFreeLoad {
+		return 0
+	}
+	frac := (load - termuxFreeLoad) / (100 - termuxFreeLoad)
+	slots := int(math.Round(termuxMaxSlots - frac*float64(termuxMaxSlots-1)))
+	if slots < 1 {
+		slots = 1
+	}
+	return slots
+}
+
+// termuxPaceLabel resume el modo actual para la consola y #ping.
+func termuxPaceLabel(load float64) string {
+	if load <= termuxFreeLoad {
+		return "sin esperas ni colas"
+	}
+	return fmt.Sprintf("espera %.1fs · %d en paralelo", adaptiveDelay(load).Seconds(), adaptiveSlots(load))
+}
+
+// runAdaptive atiende un mensaje en su propia goroutine y aplica la espera y
+// el límite de concurrencia según la carga del teléfono.
+func (app *App) runAdaptive(evt *events.Message) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Println("⚠️  Error procesando un mensaje:", r)
+			reportError("mensaje", fmt.Errorf("panic: %v\n%s", r, debug.Stack()))
+		}
+	}()
+	load := termuxLoad()
+	delay := adaptiveDelay(load)
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	if slots := adaptiveSlots(load); slots > 0 {
+		budget := termuxMaxDelay - delay
+		if budget < 0 {
+			budget = 0
+		}
+		if termuxGate.acquire(slots, budget) {
+			defer termuxGate.release()
+		}
+	}
+	app.handleMessage(evt)
+}
+
+// adaptiveGate limita cuántos mensajes corren juntos, pero nunca hace esperar
+// más del presupuesto indicado: si se agota, el mensaje sigue igual.
+type adaptiveGate struct {
+	mu     sync.Mutex
+	active int
+	wake   chan struct{}
+}
+
+// acquire espera a que haya un hueco como máximo "wait"; si se agota, devuelve
+// false para que el mensaje siga igual y nunca espere más de la cuenta.
+func (g *adaptiveGate) acquire(slots int, wait time.Duration) bool {
+	if slots <= 0 {
+		return false
+	}
+	if wait < 0 {
+		wait = 0
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		g.mu.Lock()
+		if g.active < slots {
+			g.active++
+			g.mu.Unlock()
+			return true
+		}
+		if g.wake == nil {
+			g.wake = make(chan struct{})
+		}
+		wake := g.wake
+		g.mu.Unlock()
+
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return false
+		}
+		timer := time.NewTimer(remain)
+		select {
+		case <-wake:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+}
+
+func (g *adaptiveGate) release() {
+	g.mu.Lock()
+	if g.active > 0 {
+		g.active--
+	}
+	if g.wake != nil {
+		close(g.wake)
+	}
+	g.wake = make(chan struct{})
+	g.mu.Unlock()
 }
 
 func (app *App) handleMessage(evt *events.Message) {
@@ -2034,6 +2242,10 @@ func (c *msgCtx) cmdPing() {
 	)
 	if bat := batteryLine(); bat != "" {
 		sb += "\n" + bat
+	}
+	if isTermux() {
+		load := termuxLoad()
+		sb += fmt.Sprintf("\n• Termux: *%.0f%%* de carga · %s", load, termuxPaceLabel(load))
 	}
 	// Un solo mensaje: se edita el "Midiendo latencia..." en vez de mandar otro.
 	c.editText(resp.ID, sb)
@@ -9517,9 +9729,23 @@ func (c *msgCtx) delayOnce() {
 	if c.chat.Server != types.GroupServer && c.chat.Server != types.DefaultUserServer {
 		return
 	}
+	d := replyPacingDelay()
+	if d <= 0 {
+		// Termux con carga baja: ni presencia ni espera, respuesta inmediata.
+		return
+	}
 	presence(c.client, c.chat, types.ChatPresenceComposing)
-	time.Sleep(randomReplyDelay())
+	time.Sleep(d)
 	presence(c.client, c.chat, types.ChatPresencePaused)
+}
+
+// replyPacingDelay quita el retraso humano en Termux: ahí la espera la pone el
+// planificador adaptativo y, con carga baja, la respuesta sale de inmediato.
+func replyPacingDelay() time.Duration {
+	if isTermux() {
+		return 0
+	}
+	return randomReplyDelay()
 }
 
 func (c *msgCtx) sendText(text string) {
