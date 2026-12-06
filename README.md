@@ -486,7 +486,7 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 
 Pensado para crecer con más comandos:
 
-- **Termux: modo adaptativo por carga.** Por debajo del **50 % de carga** cada mensaje se atiende al instante en su propia goroutine: sin retraso humano, sin cola y con varios comandos en paralelo. Al superar el 50 % se agrega una espera proporcional que llega como máximo a **3 s** con la carga al 100 % y se reduce la concurrencia; la espera total nunca pasa de 3 s. El retraso humano de 2–5 s (`minReplyDelay`/`maxReplyDelay`) no se aplica en Termux.
+- **Termux: modo adaptativo por rendimiento.** Con el **100 % de rendimiento** cada mensaje se atiende al instante en su propia goroutine: sin retraso humano, sin cola y sin límite de comandos en paralelo. Al bajar el rendimiento aparece una espera proporcional y se reduce la concurrencia; con **10 % o menos** el rendimiento es el mínimo: **3 s de espera** y un solo comando a la vez. La espera total nunca pasa de 3 s. El retraso humano de 2–5 s (`minReplyDelay`/`maxReplyDelay`) no se aplica en Termux.
 - Fuera de Termux: cola de mensajes + **8 workers** (`workerCount`), para que ninguna ráfaga cree goroutines sin control.
 - SQLite en **WAL** con `synchronous=NORMAL`, `busy_timeout` y 16 MB de caché: sin bloqueos y
   con muchas menos escrituras a disco.

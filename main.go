@@ -92,7 +92,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.20.0"
+	botVersion = "1.21.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -110,9 +110,9 @@ const (
 	minReplyDelay = 2 * time.Second
 	maxReplyDelay = 5 * time.Second
 
-	// Modo adaptativo de Termux: por debajo de 50 % de carga no hay espera ni
-	// cola; desde ahí la espera crece hasta 3 s con el teléfono al 100 %.
-	termuxFreeLoad = 50.0
+	// Modo adaptativo de Termux: con rendimiento al 100 % no hay espera ni
+	// cola; desde 10 % hacia abajo el rendimiento es el mínimo (3 s de espera).
+	termuxMinPerf  = 10
 	termuxMaxDelay = 3 * time.Second
 	termuxMaxSlots = 16
 
@@ -252,7 +252,7 @@ func main() {
 
 	printBootBanner()
 	if isTermux() {
-		fmt.Println("🌊 Modo adaptativo: respuesta inmediata y comandos en paralelo hasta 50% de carga; después, hasta 3 s de espera.")
+		fmt.Println("🌊 Modo adaptativo: al 100% de rendimiento no hay límites ni colas; desde 10% hacia abajo, hasta 3 s de espera.")
 	}
 
 	if runtime.GOOS == "android" {
@@ -1044,8 +1044,8 @@ func (h *consoleHUD) draw() {
 			}
 		}
 		if isTermux() {
-			load := termuxLoad()
-			for _, ln := range hudWrap(fmt.Sprintf("🌊 Carga %.0f%% · %s", load, termuxPaceLabel(load)), inner) {
+			perf := termuxPerf()
+			for _, ln := range hudWrap(fmt.Sprintf("🌊 Rendimiento %d%% · %s", perf, termuxPaceLabel(perf)), inner) {
 				b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrPink + ln + clrReset + "\n")
 			}
 		}
@@ -1470,13 +1470,14 @@ func startWorkers(app *App) {
 
 // ─────────────────── Modo adaptativo de Termux ───────────────────
 //
-// La velocidad depende de la carga del teléfono: con 50 % o menos no hay
-// espera artificial ni cola y varios comandos corren a la vez; al pasar de
-// 50 % se suma una espera proporcional (máximo 3 s con la carga al 100 %) y se
-// reduce la concurrencia. La espera total nunca supera los 3 s.
+// La velocidad depende del rendimiento disponible del teléfono: al 100 % no
+// hay espera artificial ni cola y varios comandos corren a la vez; a medida
+// que baja el rendimiento se suma una espera proporcional y se reduce la
+// concurrencia, hasta el mínimo en 10 % o menos: 3 s de espera y uno a la vez.
+// La espera total nunca supera los 3 s.
 
 var (
-	termuxLoadX10  int64
+	termuxPerfVal  int64
 	termuxLoadOnce sync.Once
 	termuxGate     adaptiveGate
 )
@@ -1514,47 +1515,50 @@ func termuxLoadLoop() {
 				load = norm
 			}
 		}
-		if load < 0 {
-			load = 0
+		perf := 100 - load
+		if perf < 0 {
+			perf = 0
 		}
-		if load > 100 {
-			load = 100
+		if perf > 100 {
+			perf = 100
 		}
-		atomic.StoreInt64(&termuxLoadX10, int64(math.Round(load*10)))
+		atomic.StoreInt64(&termuxPerfVal, int64(math.Round(perf)))
 	}
 }
 
-// termuxLoad devuelve la carga actual del teléfono (0 a 100).
-func termuxLoad() float64 {
-	load := float64(atomic.LoadInt64(&termuxLoadX10)) / 10
-	if load < 0 {
+// termuxPerf devuelve el rendimiento disponible del teléfono (0 a 100).
+func termuxPerf() int {
+	perf := atomic.LoadInt64(&termuxPerfVal)
+	if perf < 0 {
 		return 0
 	}
-	if load > 100 {
+	if perf > 100 {
 		return 100
 	}
-	return load
+	return int(perf)
 }
 
-// adaptiveDelay calcula la espera: 0 hasta 50 % y hasta 3 s al 100 %.
-func adaptiveDelay(load float64) time.Duration {
-	if load <= termuxFreeLoad {
+// adaptiveDelay calcula la espera: 0 al 100 % y hasta 3 s en 10 % o menos.
+func adaptiveDelay(perf int) time.Duration {
+	if perf >= 100 {
 		return 0
 	}
-	frac := (load - termuxFreeLoad) / (100 - termuxFreeLoad)
-	if frac > 1 {
-		frac = 1
+	if perf <= termuxMinPerf {
+		return termuxMaxDelay
 	}
+	frac := float64(100-perf) / float64(100-termuxMinPerf)
 	return time.Duration(frac * float64(termuxMaxDelay))
 }
 
 // adaptiveSlots calcula cuántos comandos corren juntos; 0 significa sin límite.
-func adaptiveSlots(load float64) int {
-	if load <= termuxFreeLoad {
+func adaptiveSlots(perf int) int {
+	if perf >= 100 {
 		return 0
 	}
-	frac := (load - termuxFreeLoad) / (100 - termuxFreeLoad)
-	slots := int(math.Round(termuxMaxSlots - frac*float64(termuxMaxSlots-1)))
+	if perf <= termuxMinPerf {
+		return 1
+	}
+	slots := int(math.Round(1 + float64(perf-termuxMinPerf)/float64(100-termuxMinPerf)*float64(termuxMaxSlots-1)))
 	if slots < 1 {
 		slots = 1
 	}
@@ -1562,11 +1566,15 @@ func adaptiveSlots(load float64) int {
 }
 
 // termuxPaceLabel resume el modo actual para la consola y #ping.
-func termuxPaceLabel(load float64) string {
-	if load <= termuxFreeLoad {
-		return "sin esperas ni colas"
+func termuxPaceLabel(perf int) string {
+	if perf >= 100 {
+		return "sin límites ni colas"
 	}
-	return fmt.Sprintf("espera %.1fs · %d en paralelo", adaptiveDelay(load).Seconds(), adaptiveSlots(load))
+	d := adaptiveDelay(perf)
+	if d < 100*time.Millisecond {
+		return fmt.Sprintf("espera %d ms", d.Milliseconds())
+	}
+	return fmt.Sprintf("espera %.1fs", d.Seconds())
 }
 
 // runAdaptive atiende un mensaje en su propia goroutine y aplica la espera y
@@ -1578,12 +1586,12 @@ func (app *App) runAdaptive(evt *events.Message) {
 			reportError("mensaje", fmt.Errorf("panic: %v\n%s", r, debug.Stack()))
 		}
 	}()
-	load := termuxLoad()
-	delay := adaptiveDelay(load)
+	perf := termuxPerf()
+	delay := adaptiveDelay(perf)
 	if delay > 0 {
 		time.Sleep(delay)
 	}
-	if slots := adaptiveSlots(load); slots > 0 {
+	if slots := adaptiveSlots(perf); slots > 0 {
 		budget := termuxMaxDelay - delay
 		if budget < 0 {
 			budget = 0
@@ -2244,8 +2252,8 @@ func (c *msgCtx) cmdPing() {
 		sb += "\n" + bat
 	}
 	if isTermux() {
-		load := termuxLoad()
-		sb += fmt.Sprintf("\n• Termux: *%.0f%%* de carga · %s", load, termuxPaceLabel(load))
+		perf := termuxPerf()
+		sb += fmt.Sprintf("\n• Termux: *%d%%* de rendimiento · %s", perf, termuxPaceLabel(perf))
 	}
 	// Un solo mensaje: se edita el "Midiendo latencia..." en vez de mandar otro.
 	c.editText(resp.ID, sb)
