@@ -88,7 +88,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.14.0"
+	botVersion = "1.14.1"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -135,8 +135,10 @@ var (
 	owner    = digitsOnly(os.Getenv("OWNER_NUMBER"))
 	dbPath   = envOr("DB_PATH", filepath.Join(sessionDir, "botgo.db"))
 	logLevel = envOr("LOG_LEVEL", "ERROR")
-	prefixes = parsePrefixes(envOr("PREFIX", defaultPrefixes))
-	warnMax  = envInt("WARN_LIMIT", 3)
+	// LOG_MESSAGES=off silencia el registro de mensajes y comandos en consola.
+	logMessages = !strings.EqualFold(envOr("LOG_MESSAGES", "on"), "off")
+	prefixes    = parsePrefixes(envOr("PREFIX", defaultPrefixes))
+	warnMax     = envInt("WARN_LIMIT", 3)
 
 	aiKey        = strings.TrimSpace(os.Getenv("AI_API_KEY"))
 	aiBase       = strings.TrimRight(envOr("AI_BASE_URL", "https://api.z.ai/api/paas/v4"), "/")
@@ -742,8 +744,8 @@ func (app *App) onEvent(evt any) {
 				app.media.put(v.Info.ID, m)
 			}
 		}
-		if strings.EqualFold(logLevel, "DEBUG") {
-			fmt.Printf("🔎 %s · %s: %q\n", v.Info.Chat, v.Info.Sender, messageText(v.Message))
+		if logMessages && !v.Info.IsFromMe {
+			logIncoming(v.Info, v.Message)
 		}
 		select {
 		case jobs <- v:
@@ -847,6 +849,9 @@ func (app *App) handleMessage(evt *events.Message) {
 	c.args = strings.TrimSpace(args)
 	if c.cmd == "" || strings.ContainsAny(c.cmd, "\n\t") {
 		return
+	}
+	if logMessages {
+		logCommand(c)
 	}
 
 	if isGroup {
@@ -8894,6 +8899,93 @@ func messageText(m *waE2E.Message) string {
 		return c
 	}
 	return ""
+}
+
+// messageKindLabel nombra el tipo de mensaje para los logs de consola.
+func messageKindLabel(m *waE2E.Message) string {
+	switch {
+	case m == nil:
+		return "vacío"
+	case m.GetReactionMessage() != nil:
+		return "reacción"
+	case m.GetImageMessage() != nil:
+		return "imagen"
+	case m.GetVideoMessage() != nil:
+		return "video"
+	case m.GetAudioMessage() != nil:
+		return "audio"
+	case m.GetStickerMessage() != nil:
+		return "sticker"
+	case m.GetDocumentMessage() != nil:
+		return "documento"
+	case m.GetLocationMessage() != nil:
+		return "ubicación"
+	case m.GetLiveLocationMessage() != nil:
+		return "ubicación en vivo"
+	case m.GetContactMessage() != nil:
+		return "contacto"
+	case m.GetContactsArrayMessage() != nil:
+		return "contactos"
+	case m.GetPollCreationMessage() != nil:
+		return "encuesta"
+	case m.GetEventMessage() != nil:
+		return "evento"
+	case m.GetButtonsMessage() != nil:
+		return "botones"
+	case m.GetListMessage() != nil:
+		return "lista"
+	case m.GetTemplateMessage() != nil:
+		return "plantilla"
+	case m.GetInteractiveMessage() != nil:
+		return "interactivo"
+	case m.GetProtocolMessage() != nil:
+		return "sistema"
+	case m.GetConversation() != "" || m.GetExtendedTextMessage() != nil:
+		return "texto"
+	}
+	return "otro"
+}
+
+// oneLine deja el texto en una sola línea y lo recorta para el log.
+func oneLine(s string, max int) string {
+	s = strings.NewReplacer("\r", " ", "\n", " ⏎ ", "\t", " ").Replace(s)
+	return clampText(strings.TrimSpace(s), max)
+}
+
+// logIncoming muestra en la consola cada mensaje recibido con su remitente,
+// su chat, el tipo y el texto. Se silencia con LOG_MESSAGES=off.
+func logIncoming(info types.MessageInfo, m *waE2E.Message) {
+	from := info.Sender.ToNonAD().User
+	if info.PushName != "" {
+		from = info.PushName + " (" + from + ")"
+	}
+	chat := info.Chat.String()
+	if info.Chat.Server == types.GroupServer {
+		chat = "grupo " + chat
+	}
+	preview := messageText(m)
+	if rx := m.GetReactionMessage(); rx != nil {
+		preview = rx.GetText() + " → " + rx.GetKey().GetID()
+	}
+	if strings.TrimSpace(preview) == "" {
+		preview = "—"
+	}
+	fmt.Printf("💬 %s · 👤 %s · %s · %s: %q\n",
+		time.Now().Format("15:04:05"), from, chat, messageKindLabel(m), oneLine(preview, 150))
+}
+
+// logCommand muestra en la consola quién ejecutó qué comando y con qué args.
+func logCommand(c *msgCtx) {
+	from := c.sender.User
+	if c.info.PushName != "" {
+		from = c.info.PushName + " (" + from + ")"
+	}
+	args := c.args
+	if args == "" {
+		args = "—"
+	}
+	fmt.Printf("⌨️  %s · 👤 %s · %s · comando %q · args: %s\n",
+		time.Now().Format("15:04:05"), from, c.chatKey, c.cmd, oneLine(args, 120))
 }
 
 func weatherName(code int) string {

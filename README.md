@@ -459,6 +459,7 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 | `DB_PATH`      | `sessions/botgo.db` | Archivo de sesión SQLite |
 | `OWNER_NUMBER` | —           | Dueño del bot: restringe `.update` y cuenta como admin |
 | `LOG_LEVEL`    | `ERROR`     | `DEBUG`, `INFO`, `WARN` o `ERROR` |
+| `LOG_MESSAGES` | `on`        | Muestra en consola cada mensaje recibido (hora, remitente, chat, tipo y texto) y cada comando ejecutado; `off` lo silencia |
 | `WARN_LIMIT`   | `3`         | Avisos antes de expulsar |
 | `AI_API_KEY`   | —           | Clave de la IA propia; sin ella `.ai` usa DeepSeek gratis |
 | `AI_BASE_URL`  | `https://api.z.ai/api/paas/v4` | Base OpenAI-compatible |
