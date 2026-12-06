@@ -92,7 +92,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.22.0"
+	botVersion = "1.22.1"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -1532,6 +1532,11 @@ func (app *App) onEvent(evt any) {
 	case *events.KeepAliveTimeout:
 		hud.setOffline()
 
+	case *events.KeepAliveRestored:
+		// Los pings volvieron a funcionar: la consola vuelve a estar en línea
+		// sin esperar al evento Connected.
+		hud.setOnline()
+
 	case *events.Disconnected:
 		hud.setOffline()
 
@@ -1587,8 +1592,9 @@ func startNetWatch(app *App) {
 // La velocidad depende del rendimiento disponible del teléfono: del 100 % al
 // 50 % no hay espera artificial ni cola y varios comandos corren a la vez. Por
 // debajo del 50 % se suma una espera proporcional y se reduce la concurrencia,
-// hasta el mínimo en 10 % o menos: 3 s de espera y uno a la vez. La espera
-// total nunca supera los 3 s.
+// hasta el mínimo en 10 % o menos: 3 s de espera y la concurrencia más baja.
+// El tope de 3 s manda incluso sobre ese límite: si se agota la espera, el
+// mensaje sigue igual, así que la concurrencia mínima es un objetivo suave.
 
 var (
 	termuxPerfVal  int64
