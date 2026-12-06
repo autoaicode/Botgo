@@ -170,7 +170,7 @@ ejemplo, con el protobuf real de WhatsApp:
 | 3 | botones | `InteractiveMessage` con botones `cta_url`, `cta_copy` y `cta_call` |
 | 4 | lista | `InteractiveMessage` con `single_select` (menú desplegable) |
 | 5 | interactivo | `InteractiveMessage` + `NativeFlow` con botones `quick_reply` |
-| 6 | carrusel | `InteractiveMessage` con varias tarjetas deslizables |
+| 6 | carrusel | `InteractiveMessage` con varias tarjetas deslizables, cada una con su miniatura subida como imagen |
 | 7 | plantilla | `TemplateMessage` con título, contenido, pie y botón |
 | 8 | encuesta | `PollCreationMessage` con tres opciones |
 | 9 | evento | `EventMessage` con fecha, recordatorio e invitados |

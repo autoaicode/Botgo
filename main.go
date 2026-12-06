@@ -46,7 +46,7 @@ import (
 	"image"
 	"image/color"
 	_ "image/gif"
-	_ "image/jpeg"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"math"
@@ -90,7 +90,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.16.1"
+	botVersion = "1.16.2"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -4615,35 +4615,129 @@ func richInteractivo(c *msgCtx) *waE2E.Message {
 }
 
 func richCarrusel(c *msgCtx) *waE2E.Message {
-	card := func(title, text, id string) *waE2E.InteractiveMessage {
-		return &waE2E.InteractiveMessage{
-			Header: &waE2E.InteractiveMessage_Header{
-				Title:    proto.String(title),
-				Subtitle: proto.String("Tarjeta"),
-			},
-			Body:   &waE2E.InteractiveMessage_Body{Text: proto.String(text)},
-			Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String(title)},
-			InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
-				NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
-					Buttons:        []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{richQuickReply("Abrir", id)},
-					MessageVersion: proto.Int32(1),
-				},
-			},
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	defs := []struct{ title, text, id string }{
+		{"Tarjeta 1", "Se desliza en horizontal.", "rich-card-1"},
+		{"Tarjeta 2", "Cada tarjeta puede tener su propio botón.", "rich-card-2"},
+		{"Tarjeta 3", "Hasta diez tarjetas por carrusel.", "rich-card-3"},
+	}
+	cards := make([]*waE2E.InteractiveMessage, 0, len(defs))
+	for i, d := range defs {
+		img, err := c.richCardImage(ctx, i)
+		if err != nil {
+			c.reply("❌ No pude preparar las miniaturas del carrusel: " + err.Error())
+			return nil
 		}
+		cards = append(cards, richCarouselCard(d.title, d.text, d.id, img))
 	}
 	return &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{
+		Header: &waE2E.InteractiveMessage_Header{HasMediaAttachment: proto.Bool(false)},
+		Body:   &waE2E.InteractiveMessage_Body{Text: proto.String("Desliza las tarjetas para ver cada opción.")},
+		Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String("BotGo · rich 6")},
 		InteractiveMessage: &waE2E.InteractiveMessage_CarouselMessage_{
 			CarouselMessage: &waE2E.InteractiveMessage_CarouselMessage{
-				Cards: []*waE2E.InteractiveMessage{
-					card("Tarjeta 1", "Se desliza en horizontal.", "rich-card-1"),
-					card("Tarjeta 2", "Cada tarjeta puede tener su propio botón.", "rich-card-2"),
-					card("Tarjeta 3", "Hasta diez tarjetas por carrusel.", "rich-card-3"),
-				},
+				Cards:            cards,
 				MessageVersion:   proto.Int32(1),
 				CarouselCardType: waE2E.InteractiveMessage_CarouselMessage_HSCROLL_CARDS.Enum(),
 			},
 		},
 	}}
+}
+
+// richCarouselCard arma una tarjeta con la imagen ya subida en el header.
+func richCarouselCard(title, text, id string, img *waE2E.ImageMessage) *waE2E.InteractiveMessage {
+	return &waE2E.InteractiveMessage{
+		Header: &waE2E.InteractiveMessage_Header{
+			Title:              proto.String(title),
+			Subtitle:           proto.String("Tarjeta"),
+			HasMediaAttachment: proto.Bool(true),
+			Media:              &waE2E.InteractiveMessage_Header_ImageMessage{ImageMessage: img},
+		},
+		Body:   &waE2E.InteractiveMessage_Body{Text: proto.String(text)},
+		Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String(title)},
+		InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
+			NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+				Buttons:           []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{richQuickReply("Abrir", id)},
+				MessageParamsJSON: proto.String("{}"),
+				MessageVersion:    proto.Int32(1),
+			},
+		},
+	}
+}
+
+// richCardImage genera una miniatura distinta por tarjeta, la sube a los
+// servidores de WhatsApp y devuelve el ImageMessage que exige el header del
+// carrusel (Baileys no acepta tarjetas sin imagen ni vídeo).
+func (c *msgCtx) richCardImage(ctx context.Context, index int) (*waE2E.ImageMessage, error) {
+	if c.client == nil {
+		return nil, errors.New("cliente no disponible")
+	}
+	full, thumb := richCardJPEG(index)
+	resp, err := c.client.Upload(ctx, full, whatsmeow.MediaImage)
+	if err != nil {
+		return nil, err
+	}
+	return &waE2E.ImageMessage{
+		URL:               proto.String(resp.URL),
+		DirectPath:        proto.String(resp.DirectPath),
+		Mimetype:          proto.String("image/jpeg"),
+		FileSHA256:        resp.FileSHA256,
+		FileEncSHA256:     resp.FileEncSHA256,
+		FileLength:        proto.Uint64(resp.FileLength),
+		MediaKey:          resp.MediaKey,
+		MediaKeyTimestamp: proto.Int64(time.Now().Unix()),
+		Width:             proto.Uint32(640),
+		Height:            proto.Uint32(360),
+		JPEGThumbnail:     thumb,
+	}, nil
+}
+
+// richCardJPEG pinta una tarjeta con degradado y una banda diagonal, y devuelve
+// el JPEG completo y otro pequeño para la vista previa.
+func richCardJPEG(index int) (full, thumb []byte) {
+	palettes := [][2][3]int{
+		{{16, 120, 160}, {32, 200, 120}},
+		{{92, 40, 170}, {230, 80, 150}},
+		{{220, 100, 30}, {250, 200, 50}},
+	}
+	p := palettes[index%len(palettes)]
+	const w, h = 640, 360
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			t := float64(x) / float64(w)
+			v := float64(y) / float64(h)
+			r := float64(p[0][0]) + (float64(p[1][0])-float64(p[0][0]))*t
+			g := float64(p[0][1]) + (float64(p[1][1])-float64(p[0][1]))*t
+			b := float64(p[0][2]) + (float64(p[1][2])-float64(p[0][2]))*t
+			shade := 0.82 + 0.18*(1-math.Abs(v-0.5)*2)
+			r, g, b = r*shade, g*shade, b*shade
+			if (x+y)%180 < 26 {
+				r, g, b = r+40, g+40, b+40
+			}
+			img.SetRGBA(x, y, color.RGBA{uint8(hudClampF(r)), uint8(hudClampF(g)), uint8(hudClampF(b)), 255})
+		}
+	}
+	var buf bytes.Buffer
+	_ = jpeg.Encode(&buf, img, &jpeg.Options{Quality: 86})
+	full = buf.Bytes()
+
+	timg := image.NewRGBA(image.Rect(0, 0, 64, 36))
+	draw.ApproxBiLinear.Scale(timg, timg.Bounds(), img, img.Bounds(), draw.Src, nil)
+	var tbuf bytes.Buffer
+	_ = jpeg.Encode(&tbuf, timg, &jpeg.Options{Quality: 70})
+	return full, tbuf.Bytes()
+}
+
+func hudClampF(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 255 {
+		return 255
+	}
+	return v
 }
 
 func richPlantilla(c *msgCtx) *waE2E.Message {
