@@ -72,6 +72,7 @@ import (
 	"github.com/KarpelesLab/gowebp"
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
+	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waAICommon"
 	"go.mau.fi/whatsmeow/proto/waAICommonDeprecated"
 	"go.mau.fi/whatsmeow/proto/waCommon"
@@ -88,7 +89,7 @@ import (
 
 const (
 	botName    = "BotGo"
-	botVersion = "1.15.0"
+	botVersion = "1.16.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -4282,9 +4283,11 @@ type richDemo struct {
 	name  string
 	desc  string
 	build func(c *msgCtx) *waE2E.Message
+	// nodes añade los nodos binarios extra del stanza (biz/interactive) que
+	// WhatsApp exige para los mensajes interactivos, igual que hace Baileys.
+	nodes func() *[]waBinary.Node
 	// fallback es el texto que se manda si WhatsApp rechaza el tipo (405 o
-	// 479): botones, listas, plantillas, interactivos, carrusel, AI rich y
-	// A2UI solo los acepta la API oficial de WhatsApp Business / Meta AI.
+	// 479).
 	fallback string
 }
 
@@ -4294,13 +4297,13 @@ type richDemo struct {
 var richDemos = []richDemo{
 	{num: 1, key: "formatos", name: "Formatos de texto", desc: "negrita, cursiva, tachado, mono, cita y listas", build: richFormatos},
 	{num: 2, key: "vista", name: "Vista previa de enlace", desc: "texto extendido con título y descripción propios", build: richVistaPrevia},
-	{num: 3, key: "botones", name: "Botones clásicos", desc: "ButtonsMessage con 3 respuestas rápidas", build: richBotones,
-		fallback: "🎛️ *Botones clásicos* (en texto)\n\nWhatsApp no deja enviar botones desde una cuenta normal. Responde con el número:\n*1.* Opción A\n*2.* Opción B\n*3.* Opción C"},
-	{num: 4, key: "lista", name: "Lista de opciones", desc: "ListMessage con secciones y filas", build: richLista,
+	{num: 3, key: "botones", name: "Botones de acción", desc: "NativeFlow con cta_url, cta_copy y cta_call", build: richBotones, nodes: richBizNodes,
+		fallback: "🎛️ *Botones de acción* (en texto)\n\n1. Abrir: https://github.com/autoaicode/Botgo\n2. Copiar: #rich 3\n3. Llamar: +5215512345678"},
+	{num: 4, key: "lista", name: "Lista de opciones", desc: "InteractiveMessage con single_select (menú)", build: richLista, nodes: richBizNodes,
 		fallback: "📋 *Lista de opciones* (en texto)\n\n*Sección uno*\n• Primera fila — Descripción de la primera\n• Segunda fila — Descripción de la segunda\n\n*Sección dos*\n• Tercera fila — Descripción de la tercera\n• Cuarta fila — Descripción de la cuarta"},
-	{num: 5, key: "interactivo", name: "Botones interactivos", desc: "InteractiveMessage + NativeFlow", build: richInteractivo,
-		fallback: "🧩 *Botones interactivos* (en texto)\n\nWhatsApp no deja enviar botones NativeFlow desde una cuenta normal. Responde *1* para Sí, *2* para No o *3* para Ver más."},
-	{num: 6, key: "carrusel", name: "Carrusel de tarjetas", desc: "InteractiveMessage con varias tarjetas", build: richCarrusel,
+	{num: 5, key: "interactivo", name: "Botones interactivos", desc: "InteractiveMessage + NativeFlow", build: richInteractivo, nodes: richBizNodes,
+		fallback: "🧩 *Botones interactivos* (en texto)\n\nResponde *1* para Sí, *2* para No o *3* para Ver más."},
+	{num: 6, key: "carrusel", name: "Carrusel de tarjetas", desc: "InteractiveMessage con varias tarjetas", build: richCarrusel, nodes: richBizNodes,
 		fallback: "🎠 *Carrusel* (en texto)\n\n*1. Tarjeta 1* — Se desliza en horizontal.\n*2. Tarjeta 2* — Cada tarjeta puede tener su propio botón.\n*3. Tarjeta 3* — Hasta diez tarjetas por carrusel."},
 	{num: 7, key: "plantilla", name: "Plantilla", desc: "TemplateMessage con título, texto, pie y botón", build: richPlantilla,
 		fallback: "📄 *Plantilla* (en texto)\n\n*Título:* Plantilla\nPlantilla con título, contenido y pie, más un botón de respuesta rápida.\n\n_El TemplateMessage real solo sale desde WhatsApp Business API._"},
@@ -4346,7 +4349,7 @@ func (c *msgCtx) richMenuText() string {
 	}
 	fmt.Fprintf(&sb, "\nUso: %srich <número|nombre>\n", p)
 	fmt.Fprintf(&sb, "Ejemplo: %srich 1   ·   %srich carrusel\n\n", p, p)
-	sb.WriteString("Los tipos 3–7, 10 y 11 los suele rechazar WhatsApp en cuentas normales: solo los acepta la API de WhatsApp Business o Meta AI. Si eso pasa, te mando el mismo contenido en texto.")
+	sb.WriteString("Botones, lista, interactivo y carrusel se envían con los nodos biz que usa WhatsApp Web (como Baileys); AI rich y A2UI van como mensaje de bot. Si tu cuenta o tu versión no los acepta, te mando el mismo contenido en texto.")
 	return sb.String()
 }
 
@@ -4357,7 +4360,11 @@ func (c *msgCtx) sendRichMsg(demo *richDemo, msg *waE2E.Message) {
 	c.delayOnce()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if _, err := c.client.SendMessage(ctx, c.chat, msg); err != nil {
+	extra := whatsmeow.SendRequestExtra{}
+	if demo.nodes != nil {
+		extra.AdditionalNodes = demo.nodes()
+	}
+	if _, err := c.client.SendMessage(ctx, c.chat, msg, extra); err != nil {
 		fmt.Printf("⚠️  rich %d (%s): %v\n", demo.num, demo.key, err)
 		if hint := richSendHint(err.Error()); hint != "" {
 			if demo.fallback != "" {
@@ -4412,46 +4419,74 @@ func richVistaPrevia(c *msgCtx) *waE2E.Message {
 }
 
 func richBotones(c *msgCtx) *waE2E.Message {
-	btn := func(id, text string) *waE2E.ButtonsMessage_Button {
-		return &waE2E.ButtonsMessage_Button{
-			ButtonID:   proto.String(id),
-			ButtonText: &waE2E.ButtonsMessage_Button_ButtonText{DisplayText: proto.String(text)},
-			Type:       waE2E.ButtonsMessage_Button_RESPONSE.Enum(),
+	btn := func(name string, params map[string]string) *waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton {
+		data, _ := json.Marshal(params)
+		return &waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
+			Name:             proto.String(name),
+			ButtonParamsJSON: proto.String(string(data)),
 		}
 	}
-	return &waE2E.Message{ButtonsMessage: &waE2E.ButtonsMessage{
-		Header:      &waE2E.ButtonsMessage_Text{Text: "🎛️ Botones clásicos"},
-		ContentText: proto.String("Pulsa uno de los botones de abajo. Al tocarlo, WhatsApp manda la respuesta al chat."),
-		FooterText:  proto.String("BotGo · rich 3"),
-		Buttons:     []*waE2E.ButtonsMessage_Button{btn("rich-btn-1", "Opción A"), btn("rich-btn-2", "Opción B"), btn("rich-btn-3", "Opción C")},
-		HeaderType:  waE2E.ButtonsMessage_TEXT.Enum(),
+	phone := owner
+	if phone == "" {
+		phone = "5215512345678"
+	}
+	return &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{
+		Header: &waE2E.InteractiveMessage_Header{
+			Title:    proto.String("🎛️ Botones de acción"),
+			Subtitle: proto.String("NativeFlow"),
+		},
+		Body:   &waE2E.InteractiveMessage_Body{Text: proto.String("Tres botones reales: abrir un enlace, copiar un texto y llamar.")},
+		Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String("BotGo · rich 3")},
+		InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
+			NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+				Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
+					btn("cta_url", map[string]string{
+						"display_text": "Abrir GitHub",
+						"url":          "https://github.com/autoaicode/Botgo",
+						"merchant_url": "https://github.com/autoaicode/Botgo",
+					}),
+					btn("cta_copy", map[string]string{"display_text": "Copiar comando", "copy_code": string(prefixes[0]) + "rich 3"}),
+					btn("cta_call", map[string]string{"display_text": "Llamar", "phone_number": "+" + phone}),
+				},
+				MessageVersion: proto.Int32(1),
+			},
+		},
 	}}
 }
 
 func richLista(c *msgCtx) *waE2E.Message {
-	row := func(id, title, desc string) *waE2E.ListMessage_Row {
-		return &waE2E.ListMessage_Row{
-			Title:       proto.String(title),
-			Description: proto.String(desc),
-			RowID:       proto.String(id),
-		}
+	row := func(id, title, desc string) map[string]string {
+		return map[string]string{"id": id, "title": title, "description": desc}
 	}
-	return &waE2E.Message{ListMessage: &waE2E.ListMessage{
-		Title:       proto.String("📋 Lista de opciones"),
-		Description: proto.String("Un menú desplegable con dos secciones y cuatro filas."),
-		ButtonText:  proto.String("Ver opciones"),
-		ListType:    waE2E.ListMessage_SINGLE_SELECT.Enum(),
-		Sections: []*waE2E.ListMessage_Section{
-			{Title: proto.String("Sección uno"), Rows: []*waE2E.ListMessage_Row{
+	params, _ := json.Marshal(map[string]any{
+		"title": "Ver opciones",
+		"sections": []any{
+			map[string]any{"title": "Sección uno", "rows": []any{
 				row("rich-row-1", "Primera fila", "Descripción de la primera"),
 				row("rich-row-2", "Segunda fila", "Descripción de la segunda"),
 			}},
-			{Title: proto.String("Sección dos"), Rows: []*waE2E.ListMessage_Row{
+			map[string]any{"title": "Sección dos", "rows": []any{
 				row("rich-row-3", "Tercera fila", "Descripción de la tercera"),
 				row("rich-row-4", "Cuarta fila", "Descripción de la cuarta"),
 			}},
 		},
-		FooterText: proto.String("BotGo · rich 4"),
+	})
+	return &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{
+		Header: &waE2E.InteractiveMessage_Header{
+			Title:    proto.String("📋 Lista de opciones"),
+			Subtitle: proto.String("single_select"),
+		},
+		Body:   &waE2E.InteractiveMessage_Body{Text: proto.String("Un menú desplegable con dos secciones y cuatro filas.")},
+		Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String("BotGo · rich 4")},
+		InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
+			NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+				Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{{
+					Name:             proto.String("single_select"),
+					ButtonParamsJSON: proto.String(string(params)),
+				}},
+				MessageVersion: proto.Int32(1),
+			},
+		},
 	}}
 }
 
@@ -4571,6 +4606,61 @@ func richEvento(c *msgCtx) *waE2E.Message {
 	}}
 }
 
+// richBizNodes arma el nodo <biz> que WhatsApp Web (y Baileys) añade al stanza
+// de botones, listas e interactivos. Sin él el servidor contesta 405 o 479.
+func richBizNodes() *[]waBinary.Node {
+	ts := strconv.FormatInt(time.Now().Unix()-77980457, 10)
+	nodes := []waBinary.Node{{
+		Tag: "biz",
+		Attrs: waBinary.Attrs{
+			"actual_actors":   "2",
+			"host_storage":    "2",
+			"privacy_mode_ts": ts,
+		},
+		Content: []waBinary.Node{
+			{Tag: "engagement", Attrs: waBinary.Attrs{
+				"customer_service_state": "open",
+				"conversation_state":     "open",
+			}},
+			{
+				Tag:   "interactive",
+				Attrs: waBinary.Attrs{"type": "native_flow", "v": "1"},
+				Content: []waBinary.Node{{
+					Tag:   "native_flow",
+					Attrs: waBinary.Attrs{"v": "9", "name": "mixed"},
+				}},
+			},
+		},
+	}}
+	return &nodes
+}
+
+// richBotMessage envuelve un richResponseMessage como mensaje de bot, que es
+// como lo manda Meta AI (y la fork de Baileys): botForwardedMessage + metadata.
+func richBotMessage(inner *waE2E.AIRichResponseMessage) *waE2E.Message {
+	inner.ContextInfo = &waE2E.ContextInfo{
+		ForwardingScore: proto.Uint32(1),
+		IsForwarded:     proto.Bool(true),
+		ForwardedAiBotMessageInfo: &waAICommon.ForwardedAIBotMessageInfo{
+			BotName: proto.String(botName),
+			BotJID:  proto.String("0@bot"),
+		},
+		ForwardOrigin: waE2E.ContextInfo_META_AI.Enum(),
+	}
+	return &waE2E.Message{
+		MessageContextInfo: &waE2E.MessageContextInfo{
+			DeviceListMetadata:        &waE2E.DeviceListMetadata{},
+			DeviceListMetadataVersion: proto.Int32(2),
+			BotMetadata: &waAICommon.BotMetadata{
+				MessageDisclaimerText: proto.String("BotGo · respuesta AI"),
+			},
+		},
+		BotForwardedMessage: &waE2E.FutureProofMessage{
+			Message: &waE2E.Message{RichResponseMessage: inner},
+		},
+	}
+}
+
 func richAIRich(c *msgCtx) *waE2E.Message {
 	text := &waAICommonDeprecated.AIRichResponseSubMessage{
 		MessageType: waAICommonDeprecated.AIRichResponseSubMessageType_AI_RICH_RESPONSE_TEXT.Enum(),
@@ -4607,10 +4697,10 @@ func richAIRich(c *msgCtx) *waE2E.Message {
 			},
 		},
 	}
-	return &waE2E.Message{RichResponseMessage: &waE2E.AIRichResponseMessage{
+	return richBotMessage(&waE2E.AIRichResponseMessage{
 		MessageType: waAICommonDeprecated.AIRichResponseMessageType_AI_RICH_RESPONSE_TYPE_STANDARD.Enum(),
 		Submessages: []*waAICommonDeprecated.AIRichResponseSubMessage{text, code, table, latex},
-	}}
+	})
 }
 
 // richA2UI manda el JSON de view models que usa el richResponse de Meta AI
@@ -4640,10 +4730,12 @@ func richA2UI(c *msgCtx) *waE2E.Message {
 		},
 	}
 	data, _ := json.Marshal(payload)
-	return &waE2E.Message{RichResponseMessage: &waE2E.AIRichResponseMessage{
+	// El unifiedResponse va en base64 del JSON, como lo manda Meta AI.
+	b64 := base64.StdEncoding.EncodeToString(data)
+	return richBotMessage(&waE2E.AIRichResponseMessage{
 		MessageType:     waAICommonDeprecated.AIRichResponseMessageType_AI_RICH_RESPONSE_TYPE_STANDARD.Enum(),
-		UnifiedResponse: &waAICommon.AIRichResponseUnifiedResponse{Data: data},
-	}}
+		UnifiedResponse: &waAICommon.AIRichResponseUnifiedResponse{Data: []byte(b64)},
+	})
 }
 
 func richContacto(c *msgCtx) *waE2E.Message {

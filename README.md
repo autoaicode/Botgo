@@ -167,8 +167,8 @@ ejemplo, con el protobuf real de WhatsApp:
 |---|--------|-----------|
 | 1 | formatos | negrita, cursiva, tachado, mono, cita y listas en un texto normal |
 | 2 | vista | texto extendido con vista previa propia (título y descripción) |
-| 3 | botones | `ButtonsMessage` con tres respuestas rápidas |
-| 4 | lista | `ListMessage` con secciones y filas |
+| 3 | botones | `InteractiveMessage` con botones `cta_url`, `cta_copy` y `cta_call` |
+| 4 | lista | `InteractiveMessage` con `single_select` (menú desplegable) |
 | 5 | interactivo | `InteractiveMessage` + `NativeFlow` con botones `quick_reply` |
 | 6 | carrusel | `InteractiveMessage` con varias tarjetas deslizables |
 | 7 | plantilla | `TemplateMessage` con título, contenido, pie y botón |
@@ -179,13 +179,14 @@ ejemplo, con el protobuf real de WhatsApp:
 | 12 | contacto | `ContactMessage` con la tarjeta vCard del bot |
 | 13 | ubicacion | `LocationMessage` con nombre, dirección y enlace al mapa |
 
-Los tipos 3–7, 10 y 11 (botones, lista, interactivo, carrusel, plantilla, AI rich y A2UI)
-no los acepta WhatsApp desde una cuenta normal: solo salen por la API de WhatsApp Business o
-Meta AI, y el servidor contesta `405` (tipo no permitido) o `479` (stanza inválida). Cuando eso
-pasa, `.rich` manda el mismo contenido en texto en vez de dejar el error. El 8 (encuesta), el 9
-(evento), el 12 (contacto) y el 13 (ubicación) también traen su versión en texto como respaldo
-por si el chat o la versión del cliente no los admite. En una cuenta Business los mensajes
-reales sí se envían.
+Los tipos 3, 4, 5 y 6 se mandan como lo hace WhatsApp Web: además del protobuf, el stanza lleva
+los nodos `<biz>` y `<interactive type="native_flow"><native_flow v="9" name="mixed"/>` que
+usa Baileys; sin ellos el servidor contesta `405` o `479`. AI rich y A2UI (10 y 11) van dentro
+de `botForwardedMessage` con la metadata de bot y el JSON del `unifiedResponse` en base64, igual
+que Meta AI. La plantilla (7) sigue siendo exclusiva de la API de WhatsApp Business. Si tu
+cuenta o tu versión del cliente rechaza un tipo, `.rich` manda el mismo contenido en texto en
+vez de dejar el error; la encuesta, el evento, el contacto y la ubicación también tienen ese
+respaldo. En una cuenta Business los mensajes reales se envían igual.
 
 #### `.device`: de qué dispositivo viene el mensaje
 
