@@ -195,6 +195,12 @@ un dominio siga sirviendo el HTML.
 mensaje se ve como el texto del `submessage`. Si tu cliente no dibuja la pantalla o WhatsApp
 rechaza el tipo, el bot manda el mismo reloj en texto (hora, fecha y desfase UTC).
 
+**Comparar las dos variantes en el móvil.** La variable `HORA_VERIFICATION` elige si el mensaje
+lleva la prueba de firma: por defecto va (`on`), y con `off` (también `0`, `no`, `false`, `sin`)
+sale sin `verificationMetadata`. Así puedes mandar `#hora` en un arranque y en otro, y ver cuál
+dibuja la tarjeta. El texto del mensaje termina con `verificationMetadata: on` u `off`, para
+saber cuál salió sin abrir los metadatos.
+
 Alias: `.time`, `.reloj`, `.clock`.
 
 #### `.device`: de qué dispositivo viene el mensaje
@@ -258,7 +264,7 @@ o separado del comando: `#ping` y `# ping` funcionan igual.
 
 | Comando | Qué hace |
 |---------|----------|
-| `.menu` | Menú completo con imagen (temática Gawr Gura) en un solo mensaje, sin páginas |
+| `.menu` | Menú completo con imagen (temática Gawr Gura) en un solo mensaje: la foto lleva el menú como pie de foto, sin páginas |
 | `.help <comando>` | Descripción, uso, alias y permisos |
 | `.ping` | Latencia de envío, uptime, versión y estado |
 | `.version` (`.ver`) | Versión, plataforma, uptime y estado de las actualizaciones |
@@ -473,6 +479,7 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 | `OWNER_NUMBER` | —           | Dueño del bot: restringe `.update` y cuenta como admin |
 | `LOG_LEVEL`    | `ERROR`     | `DEBUG`, `INFO`, `WARN` o `ERROR` |
 | `LOG_MESSAGES` | `on`        | Muestra en consola cada mensaje recibido (hora, remitente, chat, tipo y texto) y cada comando ejecutado; `off` lo silencia |
+| `HORA_VERIFICATION` | `on`   | `off` manda `.hora` sin `botMetadata.verificationMetadata`, para comparar en el móvil qué variante dibuja la tarjeta |
 | `CONSOLE_ANIM` | `on`        | Consola temática Gawr Gura: paleta cian y rosa, marco con ola y tiburón, un tiburón que surca la ola de espera, tarjetas de mensajes con decoraciones marinas y CPU/RAM del dispositivo, memoria del bot y gorutinas en tiempo real; se adapta al ancho de la terminal y `off` deja el log plano |
 | `WARN_LIMIT`   | `3`         | Avisos antes de expulsar |
 | `AI_API_KEY`   | —           | Clave de la IA propia; sin ella `.ai` usa DeepSeek gratis |

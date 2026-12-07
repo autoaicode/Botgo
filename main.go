@@ -94,7 +94,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.24.2"
+	botVersion = "1.24.3"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -163,6 +163,10 @@ var (
 	logMessages = !strings.EqualFold(envOr("LOG_MESSAGES", "on"), "off")
 	prefixes    = parsePrefixes(envOr("PREFIX", defaultPrefixes))
 	warnMax     = envInt("WARN_LIMIT", 3)
+
+	// HORA_VERIFICATION=off manda .hora sin botMetadata.verificationMetadata,
+	// para comparar en el móvil qué variante dibuja la pantalla.
+	horaVerifOn = horaVerifEnabled(os.Getenv("HORA_VERIFICATION"))
 
 	aiKey        = strings.TrimSpace(os.Getenv("AI_API_KEY"))
 	aiBase       = strings.TrimRight(envOr("AI_BASE_URL", "https://api.z.ai/api/paas/v4"), "/")
@@ -2245,16 +2249,19 @@ func (app *App) findCommand(name string) *command {
 // ─────────────────────────── Comandos: general ───────────────────────────
 
 func (c *msgCtx) cmdMenu() {
-	menu := c.app.menuText(c.info.PushName)
-	if len(menuBanner) > 0 {
-		if err := c.sendImageData(menuBanner, "image/jpeg", "🦈 *"+botName+"* · menú 🌊"); err != nil {
-			fmt.Println("⚠️  No pude enviar la imagen del menú:", err)
-		}
-	}
-	// El menú completo pasa de 6000 caracteres: se manda sin recortar para que
-	// siga siendo un solo mensaje.
 	if !repliableChat(c.chat) {
 		return
+	}
+	menu := c.app.menuText(c.info.PushName)
+	// Un solo mensaje: la imagen del menú lleva el menú completo como pie de
+	// foto, así la foto y el texto llegan juntos. Si WhatsApp rechaza la imagen,
+	// el mismo menú va como texto, también en una sola burbuja.
+	if len(menuBanner) > 0 {
+		err := c.sendImageData(menuBanner, "image/jpeg", menu)
+		if err == nil {
+			return
+		}
+		fmt.Println("⚠️  No pude enviar el menú con la imagen:", err)
 	}
 	c.delayOnce()
 	if _, err := sendText(c.client, c.chat, menu); err != nil {
@@ -5689,6 +5696,25 @@ func horaFallback(v horaView) string {
 		"UTC" + v.at.Format("-07:00")
 }
 
+// horaVerifEnabled lee HORA_VERIFICATION. Sin valor (o con on/1/si/true/con) la
+// prueba de firma va; con off/0/no/false/sin/none se quita, para comparar en el
+// móvil qué variante dibuja la tarjeta. Un valor desconocido deja la firma.
+func horaVerifEnabled(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "0", "off", "no", "false", "sin", "sin_firma", "sin-firma", "none":
+		return false
+	}
+	return true
+}
+
+// horaFirmaLabel escribe en el texto qué variante salió, para poder comparar.
+func horaFirmaLabel() string {
+	if horaVerifOn {
+		return "verificationMetadata: on"
+	}
+	return "verificationMetadata: off"
+}
+
 // horaResponseID es el id de respuesta del mensaje (botMetadata.botResponseID),
 // como el gawr-hora-<ms> de la versión Baileys.
 func horaResponseID() string {
@@ -5725,7 +5751,8 @@ func horaMessage(v horaView) *waE2E.Message {
 	}
 	sections := []any{richViewText("### " + title + "\n**" + v.name + "** · " + v.label + "\n\n" +
 		v.at.Format("15:04:05") + " · " + horaFechaES(v.at))}
-	texto := "> " + title + "\n\n**" + v.name + "** · " + v.label + "\n**" + v.at.Format("15:04:05") + "**\n" + horaFechaES(v.at)
+	texto := "> " + title + "\n\n**" + v.name + "** · " + v.label + "\n**" + v.at.Format("15:04:05") + "**\n" + horaFechaES(v.at) +
+		"\n\n_" + horaFirmaLabel() + "_"
 	inner := &waE2E.AIRichResponseMessage{
 		MessageType: waAICommonDeprecated.AIRichResponseMessageType_AI_RICH_RESPONSE_TYPE_STANDARD.Enum(),
 		Submessages: []*waAICommonDeprecated.AIRichResponseSubMessage{{
@@ -5743,25 +5770,29 @@ func horaMessage(v horaView) *waE2E.Message {
 		},
 		ForwardOrigin: waE2E.ContextInfo_META_AI.Enum(),
 	}
+	meta := &waAICommon.BotMetadata{
+		MessageDisclaimerText:       proto.String(""),
+		BotResponseID:               proto.String(horaResponseID()),
+		RichResponseSourcesMetadata: &waAICommon.BotSourcesMetadata{},
+	}
+	// verificationMetadata: sin esta prueba el cliente no dibuja las pantallas
+	// de embedded_screens y deja solo el texto. HORA_VERIFICATION=off la omite
+	// para comparar las dos variantes en el móvil.
+	if horaVerifOn {
+		meta.VerificationMetadata = &waAICommon.BotSignatureVerificationMetadata{
+			Proofs: []*waAICommon.BotSignatureVerificationUseCaseProof{{
+				Version:          proto.Int32(1),
+				UseCase:          waAICommon.BotSignatureVerificationUseCaseProof_WA_BOT_MSG.Enum(),
+				Signature:        []byte(horaProofSignature),
+				CertificateChain: [][]byte{[]byte(horaProofChain1), []byte(horaProofChain2)},
+			}},
+		}
+	}
 	return &waE2E.Message{
 		MessageContextInfo: &waE2E.MessageContextInfo{
 			DeviceListMetadata:        &waE2E.DeviceListMetadata{},
 			DeviceListMetadataVersion: proto.Int32(2),
-			BotMetadata: &waAICommon.BotMetadata{
-				MessageDisclaimerText:       proto.String(""),
-				BotResponseID:               proto.String(horaResponseID()),
-				RichResponseSourcesMetadata: &waAICommon.BotSourcesMetadata{},
-				// verificationMetadata: sin esta prueba el cliente no dibuja las
-				// pantallas de embedded_screens y deja solo el texto.
-				VerificationMetadata: &waAICommon.BotSignatureVerificationMetadata{
-					Proofs: []*waAICommon.BotSignatureVerificationUseCaseProof{{
-						Version:          proto.Int32(1),
-						UseCase:          waAICommon.BotSignatureVerificationUseCaseProof_WA_BOT_MSG.Enum(),
-						Signature:        []byte(horaProofSignature),
-						CertificateChain: [][]byte{[]byte(horaProofChain1), []byte(horaProofChain2)},
-					}},
-				},
-			},
+			BotMetadata:               meta,
 		},
 		BotForwardedMessage: &waE2E.FutureProofMessage{
 			Message: &waE2E.Message{RichResponseMessage: inner},
