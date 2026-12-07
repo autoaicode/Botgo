@@ -94,7 +94,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.24.0"
+	botVersion = "1.24.1"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -5512,6 +5512,69 @@ var horaTimezones = map[string]string{
 	"nueva zelanda": "Pacific/Auckland", "new zealand": "Pacific/Auckland", "auckland": "Pacific/Auckland",
 }
 
+// horaPlaceNames escribe los lugares como se ven en la tarjeta: cada palabra en
+// mayúscula y con las tildes que el usuario suele omitir al escribir.
+var horaPlaceNames = map[string]string{
+	"colombia": "Colombia", "bogota": "Bogotá", "bogotá": "Bogotá",
+	"mexico": "México", "méxico": "México", "mexico city": "Ciudad de México",
+	"ciudad de mexico": "Ciudad de México", "ciudad de méxico": "Ciudad de México",
+	"cdmx": "CDMX", "guadalajara": "Guadalajara", "monterrey": "Monterrey",
+	"argentina": "Argentina", "buenos aires": "Buenos Aires",
+	"chile": "Chile", "santiago": "Santiago",
+	"peru": "Perú", "perú": "Perú", "lima": "Lima",
+	"venezuela": "Venezuela", "caracas": "Caracas",
+	"ecuador": "Ecuador", "quito": "Quito", "guayaquil": "Guayaquil",
+	"bolivia": "Bolivia", "la paz": "La Paz", "santa cruz": "Santa Cruz",
+	"paraguay": "Paraguay", "asuncion": "Asunción", "asunción": "Asunción",
+	"uruguay": "Uruguay", "montevideo": "Montevideo",
+	"brasil": "Brasil", "brazil": "Brasil", "sao paulo": "São Paulo",
+	"rio de janeiro": "Río de Janeiro", "brasilia": "Brasilia",
+	"españa": "España", "espana": "España", "spain": "España",
+	"madrid": "Madrid", "barcelona": "Barcelona",
+	"francia": "Francia", "france": "Francia", "paris": "París", "parís": "París",
+	"alemania": "Alemania", "germany": "Alemania", "berlin": "Berlín", "berlín": "Berlín", "munich": "Múnich",
+	"italia": "Italia", "italy": "Italia", "roma": "Roma", "milan": "Milán",
+	"inglaterra": "Inglaterra", "england": "Inglaterra", "londres": "Londres", "london": "Londres",
+	"reino unido": "Reino Unido", "uk": "Reino Unido",
+	"portugal": "Portugal", "lisboa": "Lisboa", "lisbon": "Lisboa",
+	"japon": "Japón", "japón": "Japón", "japan": "Japón", "tokyo": "Tokio", "tokio": "Tokio", "osaka": "Osaka",
+	"china": "China", "pekin": "Pekín", "pekín": "Pekín", "beijing": "Pekín", "shanghai": "Shanghái", "hong kong": "Hong Kong",
+	"corea": "Corea del Sur", "corea del sur": "Corea del Sur", "seul": "Seúl", "seúl": "Seúl", "seoul": "Seúl",
+	"estados unidos": "Estados Unidos", "usa": "Estados Unidos", "new york": "Nueva York",
+	"los angeles": "Los Ángeles", "chicago": "Chicago",
+	"canada": "Canadá", "canadá": "Canadá", "toronto": "Toronto", "vancouver": "Vancouver",
+	"india": "India", "mumbai": "Mumbai", "nueva delhi": "Nueva Delhi",
+	"australia": "Australia", "sydney": "Sídney", "melbourne": "Melbourne",
+	"nueva zelanda": "Nueva Zelanda", "new zealand": "Nueva Zelanda", "auckland": "Auckland",
+}
+
+// horaPlaceName devuelve el nombre bonito del lugar. Si no está en la lista,
+// capitaliza cada palabra y deja en minúscula las partículas (de, del, la...).
+func horaPlaceName(query string) string {
+	if name, ok := horaPlaceNames[query]; ok {
+		return name
+	}
+	palabras := strings.Fields(query)
+	for i, p := range palabras {
+		if i > 0 && horaPlaceParticle(p) {
+			continue
+		}
+		if r := []rune(p); len(r) > 0 {
+			palabras[i] = strings.ToUpper(string(r[:1])) + string(r[1:])
+		}
+	}
+	return strings.Join(palabras, " ")
+}
+
+// horaPlaceParticle son las palabras que van en minúscula dentro de un nombre.
+func horaPlaceParticle(p string) bool {
+	switch p {
+	case "de", "del", "la", "las", "los", "y", "el":
+		return true
+	}
+	return false
+}
+
 const (
 	// horaHTMLURL y horaHTMLHost son el origen que declara la pantalla. El
 	// cliente solo dibuja el HTML si la URL y la fuente están en trusted_sources.
@@ -5521,13 +5584,6 @@ const (
 	// horaBotJID es el JID de bot con el que sale el mensaje, igual que en la
 	// fork de Baileys que usa este formato.
 	horaBotJID = "867051314767696@bot"
-
-	// Prueba de firma del builder (NIXEL MessageBuilderV4.8, la fork de Baileys)
-	// que marca el mensaje como respuesta de bot verificada. Va en base64 y se
-	// decodifica al enviar.
-	horaProofSignature = "TklYRUwuTWVzc2FnZUJ1aWxkZXJWNC44LVZlcmlmaWNhdGlvblNpZ25hdHVyZS5NZXRhZGF0YXcJdgmzQZeb4w=="
-	horaProofChain1    = "TklYRUwuTWVzc2FnZUJ1aWxkZXJWNC44LUNlcnRpZmljYXRlQ2hhaW4uTWV0YWRhdGGxMv0VzhC05crJ62cOxs83V0ireYh5LuspYcuJEMpgiZ5rXJ0eMrW+hWpXVuxxx8PT3PDhjO6XMCYHGB4/QVZkxKrUNQUXNX6Vw9n3O6RoG9mdJigqWWpaCtha+4gyY79vb7CLSwSFimwqWW6c/iut+AzTQUjWIluqSlY5XDfApsr5qMNE3IkU7S5CEelal0sYES2SiLEAuqBhDfdgzyrTlgtnjl+0WFHPeYk7ILmVUJVVHORsv28jtRNyFIHpCjenZ4OiGlWkxfGPsVsYlcgueVFFQVQmqjKdYa4vSc9SatrNZTnohpE1FruLhnRvynIVcdEDw6a0cNXtvJSfmScA0mtvhaG6SZwIuHpn2B8qoc6Imh2OlxjapKBXUHBHhUamw5VIxcmwWoqc2Z8IE6CzqD2Yr54Pweb8O0N08gQmY4uPusqa3r7RL6iGt54U6/wzPFwY8Er2aAfruoXi4N0UldPaykEeG2XKQDmHxF0S+4anXoJ1ZJNt+A++Ow+hBopPmD845fup1fAiT+FEUvvMo0usqZ1xRXwm6D9FJL5OGsGReXKOxHfxicSq/cyzqyK4i1Ba98HQz3G2LgPzc9uADEYoikinusVeSqVx1PoodxrHWZ7d83W+Pg+MdLH9fFJyTKv85LrAVPqLV4uANdMYOKd1JNNUhOMxT/ioyyZwSf/LxgbdfH1pdvGmpSOtrersf3abwHRlh/SuRa7w/I1fghgHG8+nw4QVDWqTQ20vxlXTYR4KiVPHngGHrQqaWGr7sVpqWDVzvc9S6CsXQAQtx3ANW7Io4GmaDARzp2uU1Kg3cIkItDTPC40rmR4JtXhOnn8mobggHW0k"
-	horaProofChain2    = "TklYRUwuTWVzc2FnZUJ1aWxkZXJWNC44LUNlcnRpZmljYXRlQ2hhaW4uTWV0YWRhdGHT0tMEMe9RBYgqbOdpei2JqwNhOr0xUqbEdpeo0uiqmSjxFncZ038xs/q4cullme2OyrqvA7+UryOyiA36mZO2K+j6O9E6GeikXDlB8QgDqco8F6YameJQNt0aAKLnhBeU4df6PLT40gcxugXX8C/4e4zaOChpUtd8uATY3/Sofzc7yL1Ts7gSIuqeT9O9aL6lCCIE0gs4NW5rdfF+5Ft3kWMFYZ490WHjb5BvVdIXTUryLGTTBc7t3LoPLmDrkCEvjQW8ipePnms8OM///7sEEuKm3h+ZkUF9JSz2By8vyW2qmXe0Ke3N40ObvC98PgdrDZQrOY9ssB63x2kjPjO0BNrrNX7MHsNiJKA6rhd0Dwam7VJlZJBrPUOErgLhuxJKRu2oF1U6p5y/TU3oFDhhhtJzduTwW3QJ40gGFwMfZAT0fios09Byj2em+pigGdQochRQwNfnisvkx5bzEPiTbI8AkEbWGvTyxw8tQYWKLt+bgivLFdF42rhdGl5WqzxvIGHR8DO1gGBmFNG5GA5nUvEk505j8fqqHyK/FY4g39RRVHERpt0QKWW9WOiuNWon6N/ebM3TpHsemEaQWUG2afYXyr8+RRVZ7f+lcRLXJAX5DGYAF83qRoxA03YGE4NLXdUSP4yyRpBJdIoJGtcZW/6B59c8osMMFz9b25sZIHi3J5oNRA5pl6vNtoYr2ICnoJudfnSEvF5HUWEBcsDMsuoZtIAPl8Hve3iijBNXtNB0cl+VCvRlFyXwhH39QR4xQp9P0kbB+ufXyB1U3bdUlVd3erPbhA4swwQYYMNoRnDPMcMOI3t/En+3eJfp/XUlBMaFDFGxlbn/2AfelaeYRdcmJmqlzaGxGj4Apr8801hikoLhD3R13qf5uT/sbSGQYvR7lHGN00qvPIGPJTTDUkl+zLZiR+6Cyq7WklXAoAGuPgyd/kB+IiiCV86gVsPe6NlzeukUBPotMHWvVtCA5bDpPJDMuhh+U+9vNBOks9fBRtuLAGvsCxUgHgxMIYwCTuoKGY73xbWsaWiQgZwzStgOZiu2xCQGRKICWHsGAt8nS9E4ZsHH2I0BN3PJDmV7XsiLX/OakWTdC3vgr/cBaIxT6afkj64ciw=="
 )
 
 // horaView es lo que necesita la pantalla: la zona para el JS ("auto" usa la
@@ -5598,11 +5654,7 @@ func (c *msgCtx) horaNow() (horaView, bool) {
 		c.reply("❌ No pude cargar la zona *" + tz + "*: " + err.Error())
 		return horaView{}, false
 	}
-	name := query
-	if r := []rune(name); len(r) > 0 {
-		name = strings.ToUpper(string(r[:1])) + string(r[1:])
-	}
-	return horaView{tz: tz, label: tz, name: name, at: now.In(loc)}, true
+	return horaView{tz: tz, label: tz, name: horaPlaceName(query), at: now.In(loc)}, true
 }
 
 // horaFechaES es la fecha larga en español (domingo, 7 de diciembre de 2026).
@@ -5634,14 +5686,10 @@ func horaFallback(v horaView) string {
 		"UTC" + v.at.Format("-07:00")
 }
 
-// horaB64 decodifica base64 con o sin relleno (las cadenas del builder vienen
-// recortadas).
-func horaB64(s string) []byte {
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
-		return b
-	}
-	b, _ := base64.RawStdEncoding.DecodeString(strings.TrimRight(s, "="))
-	return b
+// horaResponseID es el id de respuesta del mensaje (botMetadata.botResponseID),
+// como el gawr-hora-<ms> de la versión Baileys.
+func horaResponseID() string {
+	return "gawr-hora-" + strconv.FormatInt(time.Now().UnixMilli(), 10)
 }
 
 // horaMessage arma el mensaje: el richResponse de bot con embedded_screens, es
@@ -5692,27 +5740,18 @@ func horaMessage(v horaView) *waE2E.Message {
 		},
 		ForwardOrigin: waE2E.ContextInfo_META_AI.Enum(),
 	}
-	chain := make([][]byte, 0, 2)
-	for _, raw := range []string{horaProofChain1, horaProofChain2} {
-		if b := horaB64(raw); len(b) > 0 {
-			chain = append(chain, b)
-		}
-	}
 	return &waE2E.Message{
 		MessageContextInfo: &waE2E.MessageContextInfo{
 			DeviceListMetadata:        &waE2E.DeviceListMetadata{},
 			DeviceListMetadataVersion: proto.Int32(2),
 			BotMetadata: &waAICommon.BotMetadata{
 				MessageDisclaimerText:       proto.String(""),
+				BotResponseID:               proto.String(horaResponseID()),
 				RichResponseSourcesMetadata: &waAICommon.BotSourcesMetadata{},
-				VerificationMetadata: &waAICommon.BotSignatureVerificationMetadata{
-					Proofs: []*waAICommon.BotSignatureVerificationUseCaseProof{{
-						Version:          proto.Int32(1),
-						UseCase:          waAICommon.BotSignatureVerificationUseCaseProof_WA_BOT_MSG.Enum(),
-						Signature:        horaB64(horaProofSignature),
-						CertificateChain: chain,
-					}},
-				},
+				// Sin verificationMetadata: la firma de WhatsApp cubre el contenido y
+				// el número del remitente, así que una prueba copiada de otro build
+				// nunca valida y el cliente puede enmascarar el mensaje como
+				// "signature verification failed".
 			},
 		},
 		BotForwardedMessage: &waE2E.FutureProofMessage{

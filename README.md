@@ -179,13 +179,16 @@ segundos actualizándose cada segundo.
 
 - `#hora` usa la zona del dispositivo (`auto`).
 - `#hora japon`, `#hora cdmx`, `#hora buenos aires`… usan el mapa país/ciudad, con coincidencia
-exacta y parcial y sin distinguir mayúsculas ni tildes en las claves más comunes.
+exacta y parcial y sin distinguir mayúsculas; el nombre se muestra bien escrito (*Bogotá*,
+*Ciudad de México*, *Buenos Aires*), no solo con la primera letra en mayúscula.
 - El HTML vive en `html/hora.html` y se embebe en el binario: se puede editar sin tocar Go. Los
 marcadores `${tz}`, `${locationName}`, `${locationLabel}`, `${hora}` y `${fecha}` se
 sustituyen al enviar.
-- Igual que en Baileys, el mensaje va como `botForwardedMessage` con `botMetadata` y la prueba
-de firma del builder. Si tu cliente no dibuja la pantalla o WhatsApp rechaza el tipo, el bot
-manda el mismo reloj en texto (hora, fecha y desfase UTC).
+- El mensaje va como `botForwardedMessage` con `botMetadata` (`botResponseID` incluido) y **sin**
+`verificationMetadata`: la firma de WhatsApp cubre el contenido *y* el número del remitente, así
+que una prueba estática copiada de otro build nunca valida y el cliente puede mostrar el mensaje
+enmascarado como «signature verification failed». Si tu cliente no dibuja la pantalla o WhatsApp
+rechaza el tipo, el bot manda el mismo reloj en texto (hora, fecha y desfase UTC).
 
 Alias: `.time`, `.reloj`, `.clock`.
 
