@@ -70,6 +70,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	_ "time/tzdata"
+	"unicode"
 
 	"github.com/KarpelesLab/gowebp"
 	"github.com/skip2/go-qrcode"
@@ -92,7 +94,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.23.0"
+	botVersion = "1.24.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -142,6 +144,13 @@ const (
 //
 //go:embed assets/gura-menu.jpg
 var menuBanner []byte
+
+// horaHTML es la pantalla del reloj que manda .hora. Vive en html/hora.html
+// para poder editarla sin tocar Go; los marcadores ${tz}, ${locationName},
+// ${locationLabel}, ${hora} y ${fecha} se sustituyen al enviar.
+//
+//go:embed html/hora.html
+var horaHTML string
 
 var (
 	startTime = time.Now()
@@ -2101,6 +2110,8 @@ func (app *App) initCommands() {
 		desc: "Consumo de la API de YOSOYYO", cat: "IA", run: (*msgCtx).cmdAPIStatus})
 
 	// Consultas y utilidades
+	add(&command{name: "hora", aliases: []string{"time", "reloj", "clock"}, usage: ".hora [país/ciudad]",
+		desc: "Reloj en vivo en HTML o la hora de otro lugar", cat: "Utilidades", run: (*msgCtx).cmdHora})
 	add(&command{name: "wiki", aliases: []string{"wikipedia"}, usage: ".wiki <tema>",
 		desc: "Resumen de Wikipedia", cat: "Utilidades", run: (*msgCtx).cmdWiki})
 	add(&command{name: "traducir", aliases: []string{"tr"}, usage: ".traducir <idioma> <texto>",
@@ -4895,7 +4906,7 @@ func (c *msgCtx) sendRichMsg(demo *richDemo, msg *waE2E.Message) {
 		extra.AdditionalNodes = demo.nodes()
 	}
 	if _, err := c.client.SendMessage(ctx, c.chat, msg, extra); err != nil {
-		fmt.Printf("⚠️  rich %d (%s): %v\n", demo.num, demo.key, err)
+		fmt.Printf("⚠️  %s: %v\n", demo.key, err)
 		if hint := richSendHint(err.Error()); hint != "" {
 			if demo.fallback != "" {
 				c.reply(demo.fallback + "\n\n" + hint)
@@ -5295,9 +5306,18 @@ func richViewTable(rows []any) map[string]any {
 // richUnified arma el unifiedResponse: base64 del JSON con response_id y las
 // secciones, igual que la fork de Baileys.
 func richUnified(sections []any) *waAICommon.AIRichResponseUnifiedResponse {
+	return richUnifiedScreens(sections, nil)
+}
+
+// richUnifiedScreens es richUnified con pantallas en vivo: el mismo JSON base64
+// del unifiedResponse, más embedded_screens (el reloj de .hora).
+func richUnifiedScreens(sections, screens []any) *waAICommon.AIRichResponseUnifiedResponse {
 	payload := map[string]any{
 		"response_id": "botgo-" + strconv.FormatInt(time.Now().UnixNano(), 36),
 		"sections":    sections,
+	}
+	if len(screens) > 0 {
+		payload["embedded_screens"] = screens
 	}
 	data, _ := json.Marshal(payload)
 	return &waAICommon.AIRichResponseUnifiedResponse{Data: []byte(base64.StdEncoding.EncodeToString(data))}
@@ -5450,6 +5470,267 @@ func richUbicacion(c *msgCtx) *waE2E.Message {
 		IsLive:           proto.Bool(false),
 		Comment:          proto.String("Ubicación enviada con #rich 13"),
 	}}
+}
+
+// ─────────────────────────── Comandos: hora ───────────────────────────
+
+// horaDemo describe el mensaje de .hora para reutilizar sendRichMsg (espera,
+// metadatos y texto de respaldo).
+var horaDemo = richDemo{
+	key:  "hora",
+	name: "Reloj en vivo",
+	desc: "pantalla HTML en vivo dentro del richResponse",
+}
+
+// horaTimezones traduce el país o la ciudad que escribe el usuario a una zona
+// IANA. Es el mismo mapa del bot de Baileys, con las ciudades más buscadas.
+var horaTimezones = map[string]string{
+	"colombia": "America/Bogota", "bogota": "America/Bogota", "bogotá": "America/Bogota",
+	"mexico": "America/Mexico_City", "mexico city": "America/Mexico_City", "ciudad de mexico": "America/Mexico_City", "ciudad de méxico": "America/Mexico_City", "cdmx": "America/Mexico_City", "guadalajara": "America/Mexico_City", "monterrey": "America/Mexico_City",
+	"argentina": "America/Argentina/Buenos_Aires", "buenos aires": "America/Argentina/Buenos_Aires",
+	"chile": "America/Santiago", "santiago": "America/Santiago",
+	"peru": "America/Lima", "perú": "America/Lima", "lima": "America/Lima",
+	"venezuela": "America/Caracas", "caracas": "America/Caracas",
+	"ecuador": "America/Guayaquil", "quito": "America/Guayaquil", "guayaquil": "America/Guayaquil",
+	"bolivia": "America/La_Paz", "la paz": "America/La_Paz", "santa cruz": "America/La_Paz",
+	"paraguay": "America/Asuncion", "asuncion": "America/Asuncion", "asunción": "America/Asuncion",
+	"uruguay": "America/Montevideo", "montevideo": "America/Montevideo",
+	"brasil": "America/Sao_Paulo", "brazil": "America/Sao_Paulo", "sao paulo": "America/Sao_Paulo", "rio de janeiro": "America/Sao_Paulo", "brasilia": "America/Sao_Paulo",
+	"españa": "Europe/Madrid", "espana": "Europe/Madrid", "spain": "Europe/Madrid", "madrid": "Europe/Madrid", "barcelona": "Europe/Madrid",
+	"francia": "Europe/Paris", "france": "Europe/Paris", "paris": "Europe/Paris",
+	"alemania": "Europe/Berlin", "germany": "Europe/Berlin", "berlin": "Europe/Berlin", "berlín": "Europe/Berlin", "munich": "Europe/Berlin",
+	"italia": "Europe/Rome", "italy": "Europe/Rome", "roma": "Europe/Rome", "milan": "Europe/Rome",
+	"inglaterra": "Europe/London", "england": "Europe/London", "londres": "Europe/London", "london": "Europe/London", "reino unido": "Europe/London", "uk": "Europe/London",
+	"portugal": "Europe/Lisbon", "lisboa": "Europe/Lisbon", "lisbon": "Europe/Lisbon",
+	"japon": "Asia/Tokyo", "japón": "Asia/Tokyo", "japan": "Asia/Tokyo", "tokyo": "Asia/Tokyo", "tokio": "Asia/Tokyo", "osaka": "Asia/Tokyo",
+	"china": "Asia/Shanghai", "pekin": "Asia/Shanghai", "pekín": "Asia/Shanghai", "beijing": "Asia/Shanghai", "shanghai": "Asia/Shanghai", "hong kong": "Asia/Hong_Kong",
+	"corea": "Asia/Seoul", "corea del sur": "Asia/Seoul", "seul": "Asia/Seoul", "seúl": "Asia/Seoul", "seoul": "Asia/Seoul",
+	"estados unidos": "America/New_York", "usa": "America/New_York", "new york": "America/New_York", "los angeles": "America/Los_Angeles", "chicago": "America/Chicago",
+	"canada": "America/Toronto", "canadá": "America/Toronto", "toronto": "America/Toronto", "vancouver": "America/Vancouver",
+	"india": "Asia/Kolkata", "mumbai": "Asia/Kolkata", "nueva delhi": "Asia/Kolkata",
+	"australia": "Australia/Sydney", "sydney": "Australia/Sydney", "melbourne": "Australia/Melbourne",
+	"nueva zelanda": "Pacific/Auckland", "new zealand": "Pacific/Auckland", "auckland": "Pacific/Auckland",
+}
+
+const (
+	// horaHTMLURL y horaHTMLHost son el origen que declara la pantalla. El
+	// cliente solo dibuja el HTML si la URL y la fuente están en trusted_sources.
+	horaHTMLURL  = "https://gawrgura.servegame.net"
+	horaHTMLHost = "gawrgura.servegame.net"
+
+	// horaBotJID es el JID de bot con el que sale el mensaje, igual que en la
+	// fork de Baileys que usa este formato.
+	horaBotJID = "867051314767696@bot"
+
+	// Prueba de firma del builder (NIXEL MessageBuilderV4.8, la fork de Baileys)
+	// que marca el mensaje como respuesta de bot verificada. Va en base64 y se
+	// decodifica al enviar.
+	horaProofSignature = "TklYRUwuTWVzc2FnZUJ1aWxkZXJWNC44LVZlcmlmaWNhdGlvblNpZ25hdHVyZS5NZXRhZGF0YXcJdgmzQZeb4w=="
+	horaProofChain1    = "TklYRUwuTWVzc2FnZUJ1aWxkZXJWNC44LUNlcnRpZmljYXRlQ2hhaW4uTWV0YWRhdGGxMv0VzhC05crJ62cOxs83V0ireYh5LuspYcuJEMpgiZ5rXJ0eMrW+hWpXVuxxx8PT3PDhjO6XMCYHGB4/QVZkxKrUNQUXNX6Vw9n3O6RoG9mdJigqWWpaCtha+4gyY79vb7CLSwSFimwqWW6c/iut+AzTQUjWIluqSlY5XDfApsr5qMNE3IkU7S5CEelal0sYES2SiLEAuqBhDfdgzyrTlgtnjl+0WFHPeYk7ILmVUJVVHORsv28jtRNyFIHpCjenZ4OiGlWkxfGPsVsYlcgueVFFQVQmqjKdYa4vSc9SatrNZTnohpE1FruLhnRvynIVcdEDw6a0cNXtvJSfmScA0mtvhaG6SZwIuHpn2B8qoc6Imh2OlxjapKBXUHBHhUamw5VIxcmwWoqc2Z8IE6CzqD2Yr54Pweb8O0N08gQmY4uPusqa3r7RL6iGt54U6/wzPFwY8Er2aAfruoXi4N0UldPaykEeG2XKQDmHxF0S+4anXoJ1ZJNt+A++Ow+hBopPmD845fup1fAiT+FEUvvMo0usqZ1xRXwm6D9FJL5OGsGReXKOxHfxicSq/cyzqyK4i1Ba98HQz3G2LgPzc9uADEYoikinusVeSqVx1PoodxrHWZ7d83W+Pg+MdLH9fFJyTKv85LrAVPqLV4uANdMYOKd1JNNUhOMxT/ioyyZwSf/LxgbdfH1pdvGmpSOtrersf3abwHRlh/SuRa7w/I1fghgHG8+nw4QVDWqTQ20vxlXTYR4KiVPHngGHrQqaWGr7sVpqWDVzvc9S6CsXQAQtx3ANW7Io4GmaDARzp2uU1Kg3cIkItDTPC40rmR4JtXhOnn8mobggHW0k"
+	horaProofChain2    = "TklYRUwuTWVzc2FnZUJ1aWxkZXJWNC44LUNlcnRpZmljYXRlQ2hhaW4uTWV0YWRhdGHT0tMEMe9RBYgqbOdpei2JqwNhOr0xUqbEdpeo0uiqmSjxFncZ038xs/q4cullme2OyrqvA7+UryOyiA36mZO2K+j6O9E6GeikXDlB8QgDqco8F6YameJQNt0aAKLnhBeU4df6PLT40gcxugXX8C/4e4zaOChpUtd8uATY3/Sofzc7yL1Ts7gSIuqeT9O9aL6lCCIE0gs4NW5rdfF+5Ft3kWMFYZ490WHjb5BvVdIXTUryLGTTBc7t3LoPLmDrkCEvjQW8ipePnms8OM///7sEEuKm3h+ZkUF9JSz2By8vyW2qmXe0Ke3N40ObvC98PgdrDZQrOY9ssB63x2kjPjO0BNrrNX7MHsNiJKA6rhd0Dwam7VJlZJBrPUOErgLhuxJKRu2oF1U6p5y/TU3oFDhhhtJzduTwW3QJ40gGFwMfZAT0fios09Byj2em+pigGdQochRQwNfnisvkx5bzEPiTbI8AkEbWGvTyxw8tQYWKLt+bgivLFdF42rhdGl5WqzxvIGHR8DO1gGBmFNG5GA5nUvEk505j8fqqHyK/FY4g39RRVHERpt0QKWW9WOiuNWon6N/ebM3TpHsemEaQWUG2afYXyr8+RRVZ7f+lcRLXJAX5DGYAF83qRoxA03YGE4NLXdUSP4yyRpBJdIoJGtcZW/6B59c8osMMFz9b25sZIHi3J5oNRA5pl6vNtoYr2ICnoJudfnSEvF5HUWEBcsDMsuoZtIAPl8Hve3iijBNXtNB0cl+VCvRlFyXwhH39QR4xQp9P0kbB+ufXyB1U3bdUlVd3erPbhA4swwQYYMNoRnDPMcMOI3t/En+3eJfp/XUlBMaFDFGxlbn/2AfelaeYRdcmJmqlzaGxGj4Apr8801hikoLhD3R13qf5uT/sbSGQYvR7lHGN00qvPIGPJTTDUkl+zLZiR+6Cyq7WklXAoAGuPgyd/kB+IiiCV86gVsPe6NlzeukUBPotMHWvVtCA5bDpPJDMuhh+U+9vNBOks9fBRtuLAGvsCxUgHgxMIYwCTuoKGY73xbWsaWiQgZwzStgOZiu2xCQGRKICWHsGAt8nS9E4ZsHH2I0BN3PJDmV7XsiLX/OakWTdC3vgr/cBaIxT6afkj64ciw=="
+)
+
+// horaView es lo que necesita la pantalla: la zona para el JS ("auto" usa la
+// del dispositivo), la etiqueta que se muestra y el instante ya convertido.
+type horaView struct {
+	tz    string
+	label string
+	name  string
+	at    time.Time
+}
+
+// horaSafeName deja solo letras, números, espacios y guiones: el nombre del
+// lugar se escribe dentro del HTML y del JSON del richResponse.
+func horaSafeName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == ' ' || r == '-' || r == '_' || r == '.' || r == '\'' {
+			b.WriteRune(r)
+		}
+		if b.Len() >= 48 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// horaTimezone busca la zona: primero la clave exacta y después por
+// coincidencia parcial ("mexico city" o "ciudad de mexico").
+func horaTimezone(query string) (string, bool) {
+	if tz, ok := horaTimezones[query]; ok {
+		return tz, true
+	}
+	keys := make([]string, 0, len(horaTimezones))
+	for k := range horaTimezones {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if strings.Contains(k, query) || (len(k) >= 4 && strings.Contains(query, k)) {
+			return horaTimezones[k], true
+		}
+	}
+	return "", false
+}
+
+// horaNow resuelve el argumento de .hora. Sin argumento usa la zona del
+// dispositivo ("auto"); con argumento busca la zona y, si no existe, contesta
+// con ejemplos.
+func (c *msgCtx) horaNow() (horaView, bool) {
+	query := horaSafeName(strings.ToLower(strings.TrimSpace(c.args)))
+	now := time.Now()
+	if query == "" {
+		loc := now.Location()
+		label := loc.String()
+		if label == "" || label == "Local" {
+			label = "hora local del dispositivo"
+		}
+		return horaView{tz: "auto", label: label, name: "Local", at: now.In(loc)}, true
+	}
+	tz, ok := horaTimezone(query)
+	if !ok {
+		c.reply("❌ No encontré zona horaria para: *" + query + "*\n\n" +
+			"Prueba con un país o una ciudad: colombia, mexico, argentina, chile, peru, españa, japon, estados unidos...")
+		return horaView{}, false
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		c.reply("❌ No pude cargar la zona *" + tz + "*: " + err.Error())
+		return horaView{}, false
+	}
+	name := query
+	if r := []rune(name); len(r) > 0 {
+		name = strings.ToUpper(string(r[:1])) + string(r[1:])
+	}
+	return horaView{tz: tz, label: tz, name: name, at: now.In(loc)}, true
+}
+
+// horaFechaES es la fecha larga en español (domingo, 7 de diciembre de 2026).
+func horaFechaES(t time.Time) string {
+	dias := [...]string{"domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"}
+	meses := [...]string{"enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"}
+	return fmt.Sprintf("%s, %d de %s de %d", dias[int(t.Weekday())], t.Day(), meses[int(t.Month())-1], t.Year())
+}
+
+// horaPageHTML sustituye los marcadores de html/hora.html. La hora y la fecha
+// van también escritas, para que la pantalla se vea aun sin JavaScript.
+func horaPageHTML(v horaView) string {
+	return strings.NewReplacer(
+		"${tz}", v.tz,
+		"${locationName}", v.name,
+		"${locationLabel}", v.label,
+		"${hora}", v.at.Format("15:04:05"),
+		"${fecha}", horaFechaES(v.at),
+	).Replace(horaHTML)
+}
+
+// horaFallback es el mismo reloj en texto, para cuando el cliente no dibuja la
+// pantalla o WhatsApp rechaza el tipo.
+func horaFallback(v horaView) string {
+	return "🕐 *Reloj en vivo*\n\n" +
+		"*" + v.name + "* · " + v.label + "\n" +
+		"*" + v.at.Format("15:04:05") + "*\n" +
+		horaFechaES(v.at) + "\n" +
+		"UTC" + v.at.Format("-07:00")
+}
+
+// horaB64 decodifica base64 con o sin relleno (las cadenas del builder vienen
+// recortadas).
+func horaB64(s string) []byte {
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return b
+	}
+	b, _ := base64.RawStdEncoding.DecodeString(strings.TrimRight(s, "="))
+	return b
+}
+
+// horaMessage arma el mensaje: el richResponse de bot con embedded_screens, es
+// decir una pestaña FOAIDNixelButtonSheets con un GenAIaeacdsnwHtmlPrimitive
+// que dibuja html/hora.html. Es la versión Go del comando de Baileys.
+func horaMessage(v horaView) *waE2E.Message {
+	title := "🕐 Reloj en Vivo"
+	tab := map[string]any{
+		"id":         "tab_0",
+		"tab_header": title,
+		"sections": []any{map[string]any{
+			"__typename": "GenAIUnifiedResponseSection",
+			"view_model": map[string]any{
+				"__typename": "GenAISingleLayoutViewModel",
+				"primitive": map[string]any{
+					"__typename":      "GenAIaeacdsnwHtmlPrimitive",
+					"payload":         horaPageHTML(v),
+					"url":             horaHTMLURL,
+					"trusted_sources": []any{horaHTMLHost},
+				},
+			},
+		}},
+		"step_entries": []any{},
+	}
+	screen := map[string]any{
+		"title": title,
+		"content": []any{map[string]any{
+			"__typename": "FOAIDNixelButtonSheets",
+			"tabs":       []any{tab},
+		}},
+	}
+	sections := []any{richViewText("### " + title + "\n**" + v.name + "** · " + v.label + "\n\n" +
+		v.at.Format("15:04:05") + " · " + horaFechaES(v.at))}
+	inner := &waE2E.AIRichResponseMessage{
+		MessageType: waAICommonDeprecated.AIRichResponseMessageType_AI_RICH_RESPONSE_TYPE_STANDARD.Enum(),
+		Submessages: []*waAICommonDeprecated.AIRichResponseSubMessage{{
+			MessageType: waAICommonDeprecated.AIRichResponseSubMessageType_AI_RICH_RESPONSE_TEXT.Enum(),
+			MessageText: proto.String("> " + title),
+		}},
+		UnifiedResponse: richUnifiedScreens(sections, []any{screen}),
+	}
+	inner.ContextInfo = &waE2E.ContextInfo{
+		ForwardingScore: proto.Uint32(1),
+		IsForwarded:     proto.Bool(true),
+		ForwardedAiBotMessageInfo: &waAICommon.ForwardedAIBotMessageInfo{
+			BotName: proto.String(botName),
+			BotJID:  proto.String(horaBotJID),
+		},
+		ForwardOrigin: waE2E.ContextInfo_META_AI.Enum(),
+	}
+	chain := make([][]byte, 0, 2)
+	for _, raw := range []string{horaProofChain1, horaProofChain2} {
+		if b := horaB64(raw); len(b) > 0 {
+			chain = append(chain, b)
+		}
+	}
+	return &waE2E.Message{
+		MessageContextInfo: &waE2E.MessageContextInfo{
+			DeviceListMetadata:        &waE2E.DeviceListMetadata{},
+			DeviceListMetadataVersion: proto.Int32(2),
+			BotMetadata: &waAICommon.BotMetadata{
+				MessageDisclaimerText:       proto.String(""),
+				RichResponseSourcesMetadata: &waAICommon.BotSourcesMetadata{},
+				VerificationMetadata: &waAICommon.BotSignatureVerificationMetadata{
+					Proofs: []*waAICommon.BotSignatureVerificationUseCaseProof{{
+						Version:          proto.Int32(1),
+						UseCase:          waAICommon.BotSignatureVerificationUseCaseProof_WA_BOT_MSG.Enum(),
+						Signature:        horaB64(horaProofSignature),
+						CertificateChain: chain,
+					}},
+				},
+			},
+		},
+		BotForwardedMessage: &waE2E.FutureProofMessage{
+			Message: &waE2E.Message{RichResponseMessage: inner},
+		},
+	}
+}
+
+// cmdHora manda el reloj en vivo. Si WhatsApp rechaza el tipo, sendRichMsg usa
+// el mismo reloj en texto.
+func (c *msgCtx) cmdHora() {
+	v, ok := c.horaNow()
+	if !ok {
+		return
+	}
+	demo := horaDemo
+	demo.fallback = horaFallback(v)
+	c.sendRichMsg(&demo, horaMessage(v))
 }
 
 // ─────────────────────────── Comandos: device ───────────────────────────

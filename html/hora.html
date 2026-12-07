@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Reloj en vivo · ${locationName}</title>
+<style>
+  :root{--cian:#7fe9ff;--rosa:#ff9ecb;--tinta:#eafcff}
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    font-family:"Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;
+    color:var(--tinta);
+    background:radial-gradient(120% 90% at 15% 0%,#0f3446 0%,#071a26 45%,#03080d 100%);
+    display:flex;align-items:center;justify-content:center;
+    padding:20px;overflow:hidden;position:relative;
+  }
+  .burbuja{
+    position:absolute;border-radius:50%;
+    border:1px solid rgba(127,233,255,.22);
+    background:radial-gradient(circle at 30% 30%,rgba(127,233,255,.22),rgba(127,233,255,0) 70%);
+    animation:subir linear infinite;
+  }
+  @keyframes subir{
+    from{transform:translateY(25vh) scale(.6);opacity:0}
+    20%{opacity:.9}
+    to{transform:translateY(-130vh) scale(1.15);opacity:0}
+  }
+  .tarjeta{
+    position:relative;z-index:2;width:100%;max-width:420px;
+    padding:26px 22px 18px;border-radius:26px;text-align:center;
+    background:linear-gradient(160deg,rgba(127,233,255,.12),rgba(255,158,203,.08) 60%,rgba(3,8,13,.2));
+    border:1px solid rgba(127,233,255,.28);
+    box-shadow:0 22px 60px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.08);
+    backdrop-filter:blur(6px);
+  }
+  .marca{
+    font-size:13px;letter-spacing:.18em;text-transform:uppercase;
+    color:rgba(234,252,255,.72);margin-bottom:14px;
+  }
+  .reloj-envoltorio{position:relative;width:210px;height:210px;margin:0 auto}
+  .anillo{position:absolute;inset:0;width:100%;height:100%;transform:rotate(-90deg)}
+  .pista{fill:none;stroke:rgba(127,233,255,.14);stroke-width:4}
+  .progreso{
+    fill:none;stroke:url(#degradado);stroke-width:5;stroke-linecap:round;
+    transition:stroke-dashoffset .35s linear;
+  }
+  .reloj{
+    position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+    font-variant-numeric:tabular-nums;font-feature-settings:"tnum";
+    font-size:38px;font-weight:700;letter-spacing:.02em;
+    background:linear-gradient(100deg,var(--cian),#b8f4ff 45%,var(--rosa));
+    -webkit-background-clip:text;background-clip:text;color:transparent;
+    text-shadow:0 0 28px rgba(127,233,255,.22);
+  }
+  .fecha{margin-top:14px;font-size:15px;color:rgba(234,252,255,.86);text-transform:capitalize}
+  .zona{
+    display:inline-block;margin-top:12px;padding:5px 12px;border-radius:999px;
+    font-size:12px;letter-spacing:.04em;
+    color:var(--cian);background:rgba(127,233,255,.1);
+    border:1px solid rgba(127,233,255,.3);
+  }
+  .pie{
+    margin-top:16px;padding-top:12px;font-size:11px;letter-spacing:.12em;
+    text-transform:uppercase;color:rgba(234,252,255,.42);
+    border-top:1px solid rgba(127,233,255,.14);
+  }
+  @media (max-width:360px){
+    .reloj-envoltorio{width:168px;height:168px}
+    .reloj{font-size:30px}
+  }
+</style>
+</head>
+<body>
+  <div class="burbuja" style="width:86px;height:86px;left:5%;animation-duration:15s"></div>
+  <div class="burbuja" style="width:52px;height:52px;left:22%;animation-duration:11s;animation-delay:2s"></div>
+  <div class="burbuja" style="width:120px;height:120px;right:2%;animation-duration:19s;animation-delay:1s"></div>
+  <div class="burbuja" style="width:38px;height:38px;right:26%;animation-duration:9s;animation-delay:4s"></div>
+
+  <main class="tarjeta">
+    <div class="marca">🦈 ${locationName}</div>
+    <div class="reloj-envoltorio">
+      <svg class="anillo" viewBox="0 0 120 120" aria-hidden="true">
+        <defs>
+          <linearGradient id="degradado" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#7fe9ff"/>
+            <stop offset="100%" stop-color="#ff9ecb"/>
+          </linearGradient>
+        </defs>
+        <circle class="pista" cx="60" cy="60" r="54"></circle>
+        <circle id="progreso" class="progreso" cx="60" cy="60" r="54"></circle>
+      </svg>
+      <div class="reloj" id="reloj">${hora}</div>
+    </div>
+    <div class="fecha" id="fecha">${fecha}</div>
+    <div class="zona" id="zona">${locationLabel}</div>
+    <div class="pie">GuraBot · aaa~ 💙</div>
+  </main>
+
+<script>
+(function () {
+  var TZ = '${tz}';
+  var LUGAR = '${locationName}';
+  var ZONA = '${locationLabel}';
+  var CIRC = 2 * Math.PI * 54;
+  var reloj = document.getElementById('reloj');
+  var lineaFecha = document.getElementById('fecha');
+  var lineaZona = document.getElementById('zona');
+  var progreso = document.getElementById('progreso');
+  progreso.style.strokeDasharray = CIRC.toFixed(1);
+
+  function copiar(base) {
+    var salida = {};
+    for (var clave in base) {
+      if (Object.prototype.hasOwnProperty.call(base, clave)) { salida[clave] = base[clave]; }
+    }
+    if (TZ && TZ !== 'auto') { salida.timeZone = TZ; }
+    return salida;
+  }
+
+  function texto(cuando, base) {
+    try { return new Intl.DateTimeFormat('es', copiar(base)).format(cuando); }
+    catch (e) { return new Intl.DateTimeFormat('es', base).format(cuando); }
+  }
+
+  function partesHora(cuando) {
+    var base = { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' };
+    var partes;
+    try { partes = new Intl.DateTimeFormat('es', copiar(base)).formatToParts(cuando); }
+    catch (e) { partes = new Intl.DateTimeFormat('es', base).formatToParts(cuando); }
+    var salida = { hora: '00', minuto: '00', segundo: '00' };
+    for (var i = 0; i < partes.length; i++) {
+      if (partes[i].type === 'hour') { salida.hora = partes[i].value; }
+      else if (partes[i].type === 'minute') { salida.minuto = partes[i].value; }
+      else if (partes[i].type === 'second') { salida.segundo = partes[i].value; }
+    }
+    return salida;
+  }
+
+  function dosDigitos(valor) {
+    var v = String(valor);
+    return v.length < 2 ? '0' + v : v;
+  }
+
+  function pintar() {
+    var ahora = new Date();
+    var p = partesHora(ahora);
+    var seg = parseInt(p.segundo, 10) || 0;
+    reloj.textContent = dosDigitos(p.hora) + ':' + dosDigitos(p.minuto) + ':' + dosDigitos(p.segundo);
+    lineaFecha.textContent = texto(ahora, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+    lineaZona.textContent = ZONA;
+    progreso.style.strokeDashoffset = (CIRC * (1 - seg / 60)).toFixed(1);
+    document.title = reloj.textContent + ' · ' + LUGAR;
+  }
+
+  pintar();
+  setInterval(pintar, 1000);
+})();
+</script>
+</body>
+</html>

@@ -170,6 +170,25 @@ cuenta o tu versión del cliente rechaza un tipo, `.rich` manda el mismo conteni
 vez de dejar el error; la encuesta, el evento, el contacto y la ubicación también tienen ese
 respaldo. En una cuenta Business los mensajes reales se envían igual.
 
+#### `.hora`: reloj en vivo dentro de un mensaje
+
+`#hora` manda un mensaje de bot con una **pantalla HTML en vivo**: el mismo `richResponse` de
+Meta AI, pero con `embedded_screens` (un `FOAIDNixelButtonSheets` con una pestaña y un
+`GenAIaeacdsnwHtmlPrimitive`) que dibuja el reloj, la fecha y la zona, con el anillo de
+segundos actualizándose cada segundo.
+
+- `#hora` usa la zona del dispositivo (`auto`).
+- `#hora japon`, `#hora cdmx`, `#hora buenos aires`… usan el mapa país/ciudad, con coincidencia
+exacta y parcial y sin distinguir mayúsculas ni tildes en las claves más comunes.
+- El HTML vive en `html/hora.html` y se embebe en el binario: se puede editar sin tocar Go. Los
+marcadores `${tz}`, `${locationName}`, `${locationLabel}`, `${hora}` y `${fecha}` se
+sustituyen al enviar.
+- Igual que en Baileys, el mensaje va como `botForwardedMessage` con `botMetadata` y la prueba
+de firma del builder. Si tu cliente no dibuja la pantalla o WhatsApp rechaza el tipo, el bot
+manda el mismo reloj en texto (hora, fecha y desfase UTC).
+
+Alias: `.time`, `.reloj`, `.clock`.
+
 #### `.device`: de qué dispositivo viene el mensaje
 
 `#device` (o `#device` respondiendo a un mensaje) muestra lo que WhatsApp sí expone:
@@ -247,6 +266,7 @@ o separado del comando: `#ping` y `# ping` funcionan igual.
 | `.toimg` | Sticker WebP → imagen PNG (responde al sticker) |
 | `.qr <texto>` | Genera un código QR como imagen |
 | `.clima <ciudad>` | Clima actual vía Open-Meteo (sin API key) |
+| `.hora [país/ciudad]` | Reloj en vivo en una pantalla HTML dentro de un mensaje de bot; sin argumento usa tu zona y con país o ciudad (`.hora japon`) la de ese lugar |
 | `.encuesta pregunta \| op1 \| op2` | Crea una encuesta nativa de WhatsApp |
 | `.acortar <url>` | Acorta un enlace con is.gd |
 
