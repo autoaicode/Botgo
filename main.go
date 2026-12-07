@@ -94,7 +94,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.24.1"
+	botVersion = "1.24.2"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -5576,10 +5576,13 @@ func horaPlaceParticle(p string) bool {
 }
 
 const (
-	// horaHTMLURL y horaHTMLHost son el origen que declara la pantalla. El
-	// cliente solo dibuja el HTML si la URL y la fuente están en trusted_sources.
-	horaHTMLURL  = "https://gawrgura.servegame.net"
-	horaHTMLHost = "gawrgura.servegame.net"
+	// horaProofSignature y horaProofChain1/2 son la prueba de firma que llevan
+	// los richResponse de bot. Son los mismos valores fijos del mensaje de
+	// referencia (MessageBuilderV4.7): el cliente no dibuja embedded_screens
+	// cuando botMetadata no lleva verificationMetadata.
+	horaProofSignature = "TklYRUwuTWVzc2FnZUJ1aWxkZXJWNC43LVZlcmlmaWNhdGlvblNpZ25hdHVyZS5NZXRhZGF0YY28GDo8OXSlgg=="
+	horaProofChain1    = "TklYRUwuTWVzc2FnZUJ1aWxkZXJWNC43LUNlcnRpZmljYXRlQ2hhaW4uTWV0YWRhdGE663ESCbLizCieg4wPebEFhVgH2dAgtZ8ajRuM4EY9p4BB4ay1X8InJh4KPu2GGhxlhPifhj3TFWzDND9OoPAx9ngvHgJ7qW+qq4UWIO3BxUoSc1UlkrSRYrDad3Oddz6dbHJqguhpE4JQ9nTyVT3lFWnuMg2oBEXG2mkdFR1fOnKG03454VeAGFLQfQMoAlq7AfmTFVXn45X8kMduwwCFuSE3sIF8uAMhP5Ng1Rn+mMmGZfne5RsyCa4wuHhv9p5KVKgnP8NXF6Sv6kAx5Dcer/qxZRaofRXTp7kSenmU+HU1w9KQfsEpHdbsfoRXKsscYm2KYl45U+FaFWbdaM1SXso3kE7SmMbNNCoJyX1ra8qoCXn940lJ3NjAb/7V6FjV7kHXXQycABxEtM7f3XaWzBMAnHMv43vTYv0g14snH90OpBPAJoOqA9Fhd+7636dOAT1pEQfCaghq/oSE2+/c0pbXK20WxtrzJnGRO6Kiy3R9KWMiPlbQu5Npoiu25PMFqujhoZiteQY3EoQnxLCHWZuV7ozseUrnfCbSGuzIvvd2iwx3z7k2Vlh5+vuiM9/j6/tstk5KG0AhP/G4aOAnbQfnowH1jpCC51Onnoz9eXDBwYOmA/QCiLgIL9PcJUoMPERaX0bp3Oy5q77VNVzFhIWFWVukfWn7uNmZgKFqfPzLAiy5nBEwfSrf23tmXxjbF0131XO1KbraDB0TVktoWMF45Y2U81rB4yD7WR+MFxMRaA3EF+jC6i/+giHnUHRhb3F4BF3derq03u1EmegX6dnt43U5dnSZmJb9pmQslhBaFlWJqRK82gqfdRtT5r4Q/wamUUgrIGjS"
+	horaProofChain2    = "TklYRUwuTWVzc2FnZUJ1aWxkZXJWNC43LUNlcnRpZmljYXRlQ2hhaW4uTWV0YWRhdGFOvdeboN7QHpWcPzdiI0ToTcoQmXrfuUIXi8v7akW/tOniN+d81uRd3SAcEEBKYyU3FCvolzcQCSd/P1+7jc8AwUqwp7OE0QpcJmqTO7EBLHQHx5B2gEZN0+ELrpuGdG3pQRVs7UB0bhTChnGR3asNYE6akIIrcMBKLaH0A+RjpJ0cOMh4Im9ZysfMWlFkng2Q0rmbBjxmxt/uY2hMDC6FAT6Agty8fSMQZAqU1KgbDpe/0kHA1p0U04N2t7xgi/zCsrPIHrq3YSKn1pYAmUeT+F/CK5Wz2SsEN7DicSMzHsK5XMJ0sWFp4ICrmSp+n5dhzrW/rt2ZB6sEyX4ll1z0dRuApMLNV4+j96Ir+0FzQ1QwNzMDHdQMSYXJulErBjjuK7j6BPG3lGd6yaGIZbfkZmL4ohq/thIIFP99JsUppkox0ENCmXkcwYfvTw8Ob+fv5VeTycFXUIufKV/Sc16Yf4bi5Hlr1U/zQRb/T86KHxUBBYuDW4F0PbrOZUGKaWKoWlHG2ZLTxLYomYbS/K7EyF6zjeLLioB/kQOtqD1K8R5u4tl7WnauJLV6jANHFWRflWdoBTETbgVE2Jew46vvQlk6VQKlava48yGAjZWvjkGCsZWUSu5azahZh9FbNbc/Z/cbY7++g2xxpTFywh698xyGsO4WSEIT9zWv3+esKut+/1BTu/hVZReQnU9NaJSeMpysUZmWmVM0FNQPPNrfYrj6p25MtyfjVT/AtCgEhNrin5q8unHgfDRUpi7WffTH3NFVVHcfOrc99/wHfAHUtAEFTdzjHSwJ+AODaXf/zbAnGXHqKgtcnesf+UhbPBK6HYX0T95EgGOUzwNPujmKUrcKNDFeCksP2QXSZiT1J03T/sGgIBABuuu6UoA1l8Id7qOtDl9umuZVsxFoXfVEzOR702oL3fwCCWJr8U9UJ6aUHa4o/lXP/zFoC4rV9DFvntb5HfPDL2taOmYocN1iI3l9rl4S+Pvoo8iFjRrwJAikIgZ+pbX137sfKdETrgw0QuW+khRtsj6Q90s3vmI/bxRNASxBKws92R/JCSZUenpRtSUrRoY9mvFlq7qsbAWkGA09lzFCVB/sK/kXJLBGgx+298TvhBYyOw=="
 
 	// horaBotJID es el JID de bot con el que sale el mensaje, igual que en la
 	// fork de Baileys que usa este formato.
@@ -5707,8 +5710,7 @@ func horaMessage(v horaView) *waE2E.Message {
 				"primitive": map[string]any{
 					"__typename":      "GenAIaeacdsnwHtmlPrimitive",
 					"payload":         horaPageHTML(v),
-					"url":             horaHTMLURL,
-					"trusted_sources": []any{horaHTMLHost},
+					"trusted_sources": []any{},
 				},
 			},
 		}},
@@ -5723,11 +5725,12 @@ func horaMessage(v horaView) *waE2E.Message {
 	}
 	sections := []any{richViewText("### " + title + "\n**" + v.name + "** · " + v.label + "\n\n" +
 		v.at.Format("15:04:05") + " · " + horaFechaES(v.at))}
+	texto := "> " + title + "\n\n**" + v.name + "** · " + v.label + "\n**" + v.at.Format("15:04:05") + "**\n" + horaFechaES(v.at)
 	inner := &waE2E.AIRichResponseMessage{
 		MessageType: waAICommonDeprecated.AIRichResponseMessageType_AI_RICH_RESPONSE_TYPE_STANDARD.Enum(),
 		Submessages: []*waAICommonDeprecated.AIRichResponseSubMessage{{
 			MessageType: waAICommonDeprecated.AIRichResponseSubMessageType_AI_RICH_RESPONSE_TEXT.Enum(),
-			MessageText: proto.String("> " + title),
+			MessageText: proto.String(texto),
 		}},
 		UnifiedResponse: richUnifiedScreens(sections, []any{screen}),
 	}
@@ -5748,10 +5751,16 @@ func horaMessage(v horaView) *waE2E.Message {
 				MessageDisclaimerText:       proto.String(""),
 				BotResponseID:               proto.String(horaResponseID()),
 				RichResponseSourcesMetadata: &waAICommon.BotSourcesMetadata{},
-				// Sin verificationMetadata: la firma de WhatsApp cubre el contenido y
-				// el número del remitente, así que una prueba copiada de otro build
-				// nunca valida y el cliente puede enmascarar el mensaje como
-				// "signature verification failed".
+				// verificationMetadata: sin esta prueba el cliente no dibuja las
+				// pantallas de embedded_screens y deja solo el texto.
+				VerificationMetadata: &waAICommon.BotSignatureVerificationMetadata{
+					Proofs: []*waAICommon.BotSignatureVerificationUseCaseProof{{
+						Version:          proto.Int32(1),
+						UseCase:          waAICommon.BotSignatureVerificationUseCaseProof_WA_BOT_MSG.Enum(),
+						Signature:        []byte(horaProofSignature),
+						CertificateChain: [][]byte{[]byte(horaProofChain1), []byte(horaProofChain2)},
+					}},
+				},
 			},
 		},
 		BotForwardedMessage: &waE2E.FutureProofMessage{

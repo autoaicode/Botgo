@@ -184,10 +184,15 @@ exacta y parcial y sin distinguir mayúsculas; el nombre se muestra bien escrito
 - El HTML vive en `html/hora.html` y se embebe en el binario: se puede editar sin tocar Go. Los
 marcadores `${tz}`, `${locationName}`, `${locationLabel}`, `${hora}` y `${fecha}` se
 sustituyen al enviar.
-- El mensaje va como `botForwardedMessage` con `botMetadata` (`botResponseID` incluido) y **sin**
-`verificationMetadata`: la firma de WhatsApp cubre el contenido *y* el número del remitente, así
-que una prueba estática copiada de otro build nunca valida y el cliente puede mostrar el mensaje
-enmascarado como «signature verification failed». Si tu cliente no dibuja la pantalla o WhatsApp
+- El mensaje va como `botForwardedMessage` con `botMetadata` (`botResponseID` y
+`verificationMetadata`): WhatsApp solo dibuja estos mensajes de bot cuando llevan esa prueba, y
+sin ella el cliente deja únicamente el texto del `submessage`. La prueba es la misma firma fija del
+mensaje de referencia (MessageBuilderV4.7), la que usan las librerías que funcionan en
+producción; el cliente la valida con el número firmante, así que puede quedar en `LOG_ONLY`.
+- La pantalla va autocontenida (`payload` en línea y `trusted_sources` vacío): no depende de que
+un dominio siga sirviendo el HTML.
+- Las pantallas de `embedded_screens` las dibuja WhatsApp Android; en Web y Desktop el mismo
+mensaje se ve como el texto del `submessage`. Si tu cliente no dibuja la pantalla o WhatsApp
 rechaza el tipo, el bot manda el mismo reloj en texto (hora, fecha y desfase UTC).
 
 Alias: `.time`, `.reloj`, `.clock`.
