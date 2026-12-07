@@ -32,7 +32,7 @@ arranques ya no pregunta nada: reconecta solo desde ahí. Si quieres desvincular
 ## Hosting gratis (sin instalar dependencias)
 
 Los hostings de bots gratis suelen dar Node.js o Python, pero **no Go, `pip` ni `apt`**, así que
-`go build`, `go mod tidy` y `pip install yt-dlp` fallan. La solución es no compilar ni instalar nada
+`go build`, `go mod tidy` y `pip install …` fallan. La solución es no compilar ni instalar nada
 en el servidor: se sube el **binario estático** (Go puro, sin cgo, con todo dentro) y se ejecuta.
 
 1. Descarga el binario de tu arquitectura desde
@@ -59,10 +59,9 @@ Notas para hostings gratis:
   debe estar en una carpeta con permiso de escritura). Si el repositorio es privado, define
   `GITHUB_TOKEN` con un token de solo lectura y permiso **Contents: Read**; si es público no hace
   falta. Sin ese permiso GitHub responde 404 aunque las releases existan.
-- `.tiktok`, `.kwai` y `.pinterest` funcionan en **Go puro**, sin instalar nada. `.play` y `.video`
-  de YouTube/Facebook sí usan yt-dlp: sube el binario estático `yt-dlp_linux` (o
-  `yt-dlp_linux_aarch64`) y define `YTDLP_PATH=./yt-dlp`. `.play` además necesita `ffmpeg` para
-  convertir a MP3, así que en muchos hostings gratis solo `.video` funcionará.
+- `.tiktok`, `.kwai`, `.pinterest`, `.play` y `.video`/`.play2` funcionan **sin instalar nada**:
+  descargan con APIs (YouTube por YOSOYYO/TubeAPI, TikTok por tikwm, Facebook e Instagram por
+  YOSOYYO), así que no necesitan `yt-dlp` ni `ffmpeg`.
 - Consumo aproximado: **80–150 MB de RAM**. Con 256 MB puede quedarse corto al subir videos;
   512 MB va bien.
 
@@ -118,28 +117,11 @@ tmux attach -t bot                # volver a entrar
 
 También desactiva la optimización de batería para Termux en los ajustes de Android.
 
-### Descargas en Termux (yt-dlp, opcional)
+### Descargas en Termux (sin instalar nada)
 
-`.play` y `.video` llaman a `yt-dlp`, así que hay que instalarlo una vez (`.tiktok`, `.kwai` y
-`.pinterest` no lo necesitan: leen la página y bajan el archivo directo en Go puro):
-
-```bash
-pkg install -y python python-pip ffmpeg
-pip install -U "yt-dlp[default]"
-pkg install -y deno          # necesario para YouTube (retos JS); si no existe: pkg install -y nodejs
-```
-
-Comprobar que quedó bien:
-
-```bash
-yt-dlp --version
-ffmpeg -version
-```
-
-Si usas `node` en lugar de Deno, añade `--js-runtimes node` a la llamada o instala Deno (viene
-habilitado por defecto). Mantén yt-dlp al día con `pip install -U "yt-dlp[default]"`: YouTube y
-TikTok cambian seguido. Para contenido privado de Facebook, exporta un `cookies.txt` y define
-`YTDLP_COOKIES=/ruta/al/cookies.txt`.
+`.play`, `.video`/`.play2`, `.tiktok`, `.kwai` y `.pinterest` usan APIs o Go puro, así que no hay
+que instalar `yt-dlp`, `ffmpeg`, Python ni Deno. El audio de `.play` solo está disponible para
+YouTube; para TikTok, Facebook e Instagram usa `.play2 <enlace>` (video).
 
 ### Actualización automática
 
@@ -277,20 +259,19 @@ Solo se pueden convertir imágenes que el bot haya recibido desde que está ence
 | Comando | Qué hace |
 |---------|----------|
 | `.play <texto o enlace>` | Audio MP3 128 kbps (si escribes texto, busca el primero en YouTube) |
-| `.video <enlace> [360\|480\|720]` | Video MP4, 480p por defecto y 720p como máximo |
+| `.video <enlace> [360\|480\|720]` · `.play2` | Video MP4 por API, 480p por defecto y 720p como máximo |
 | `.shorts <enlace>` | YouTube Short en MP4 (720p) |
 | `.ytsearch <búsqueda>` | Busca videos en YouTube y lista hasta 8 con enlace |
 | `.tiktok <enlace o texto>` | Video de TikTok sin watermark vía tikwm (con texto busca y manda hasta 3 en álbum) |
 | `.kwai <enlace>` | Video de Kwai sin marca de agua (scraping del `contentUrl`) |
 | `.pinterest <enlace o texto>` | Pin o tablero como álbum; con texto busca (API de YOSOYYO, buscador de Pinterest y `r.jina.ai`) |
 
-`.play` y `.video` funcionan con **YouTube, TikTok, Facebook, Instagram y X** (todo lo que soporta
-yt-dlp). La plataforma se detecta por el enlace. `.tiktok` **no necesita yt-dlp**: lee el `playAddr`
-que TikTok incrusta en la página (con cookies y `Referer`, como el navegador), así que funciona en
-hostings donde no se puede instalar nada. `.video` con un enlace de TikTok también usa esa ruta
-cuando yt-dlp no está.
+`.play` y `.play2` (alias de `.video`) usan **solo APIs**, sin `yt-dlp` ni binarios externos.
+YouTube va por YOSOYYO/TubeAPI, TikTok por tikwm, y Facebook e Instagram por YOSOYYO. La plataforma
+se detecta por el enlace. El audio por API solo existe para YouTube: con un enlace de TikTok,
+Facebook o Instagram usa `.play2` para bajar el video.
 
-**Kwai no está en yt-dlp**, por eso `.kwai` lee la página del video y baja el MP4 del `contentUrl`
+**Kwai no tiene API de descarga**, por eso `.kwai` lee la página del video y baja el MP4 del `contentUrl`
 del JSON-LD (acepta `kwai.com/@usuario/video/<id>`, `k.kwai.com/...` y enlaces cortos que redirijan
 ahí). Si el video es privado o de otra región, avisa.
 
@@ -320,7 +301,7 @@ terminar, y al arrancar se limpian los restos de más de 3 horas.
 Estos comandos son un port de los métodos de
 [Bot.python](https://github.com/Andresv27728/Bot.python) (el bot de Telegram del mismo autor) y usan
 claves públicas gratuitas, así que funcionan en un hosting donde no se puede instalar `pip`, `apt`
-ni yt-dlp.
+ni binarios externos.
 
 | Comando | Qué hace |
 |---------|----------|
@@ -335,13 +316,13 @@ ni yt-dlp.
 | `.tourl <url>` | Sube un archivo a servidores públicos y devuelve los enlaces |
 | `.ytmusic <búsqueda>` | Busca música en YouTube Music |
 
-`.play`, `.video` y `.shorts` de YouTube **también funcionan sin yt-dlp**: si el binario no está, el
-bot pide los enlaces a `YOSOYYO /api/youtube/v2` y, si esa ruta falla, a **TubeAPI**. Así el mismo
-comando sirve en Termux (con yt-dlp) y en un hosting gratis (sin nada instalado). `.ytsearch` usa
-`/api/ytsearch` para buscar y devuelve títulos, canal, duración y enlace de cada video.
+`.play`, `.play2` (`.video`) y `.shorts` de YouTube funcionan **solo con APIs**: el bot pide los
+enlaces a `YOSOYYO /api/youtube/v2` y, si esa ruta falla, a **TubeAPI**. No hace falta instalar
+nada, ni en Termux ni en un hosting gratis. `.ytsearch` usa `/api/ytsearch` para buscar y devuelve
+títulos, canal, duración y enlace de cada video.
 
-TikTok usa **tikwm.com**, que devuelve el MP4 sin marca de agua y también permite buscar por texto;
-si tikwm falla, se usa el respaldo en Go puro que lee el `playAddr` de la página.
+TikTok usa **tikwm.com**, que devuelve el MP4 sin marca de agua y también permite buscar por texto.
+Es la única ruta (API), sin scraping ni binarios externos.
 
 ### IA
 
@@ -479,8 +460,6 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 | `ERROR_REPORT_MIN` | `10`    | Minutos mínimos entre subidas del reporte de errores |
 | `ERROR_REPORT_MAX` | `40`    | Errores que guarda `errores/ultimos.md` |
 | `GITHUB_TOKEN` | —           | Token del repositorio: **Contents: Read** para `.update` y la actualización automática, y **Contents: Read and write** si quieres que los errores se suban a `errores/ultimos.md` |
-| `YTDLP_PATH`   | `yt-dlp`    | Ruta o nombre del binario de yt-dlp |
-| `YTDLP_COOKIES` | —          | Ruta a un `cookies.txt` (Facebook/TikTok privados) |
 
 ## Rendimiento
 
@@ -498,5 +477,5 @@ Pensado para crecer con más comandos:
   consultar SQLite en cada mensaje.
 - Caché acotada de imágenes/videos recientes (300) para poder convertir en sticker el mensaje citado.
 - Dependencias nuevas en Go puro (`gowebp`, `skip2/go-qrcode`, `golang.org/x/image`): sin cgo, así
-  que Termux sigue compilando igual (ffmpeg solo lo usa yt-dlp al descargar).
+  que Termux sigue compilando igual.
 - Descargas limitadas a 2 en paralelo, con timeout y carpeta temporal por descarga.

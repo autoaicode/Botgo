@@ -92,7 +92,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.22.1"
+	botVersion = "1.23.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -123,12 +123,11 @@ const (
 	maxMediaCache  = 300
 
 	// Descargas: límites para no reventar los datos ni la RAM del teléfono.
-	maxAudioSize    = 16 << 20
-	maxVideoSize    = 50 << 20
-	maxAudioDur     = 15 * time.Minute
-	maxVideoDur     = 15 * time.Minute
-	downloadTimeout = 5 * time.Minute
-	maxDownloads    = 2
+	maxAudioSize = 16 << 20
+	maxVideoSize = 50 << 20
+	maxAudioDur  = 15 * time.Minute
+	maxVideoDur  = 15 * time.Minute
+	maxDownloads = 2
 
 	// Prefijos válidos. Solo se aceptan estos caracteres: así un PREFIX mal
 	// escrito nunca convierte un texto normal ("mping") en comando.
@@ -163,9 +162,6 @@ var (
 	aiDailyLimit = envInt("AI_DAILY_LIMIT", 30)
 
 	httpClient = &http.Client{Timeout: 20 * time.Second}
-
-	ytdlpPath    = envOr("YTDLP_PATH", "yt-dlp")
-	ytdlpCookies = strings.TrimSpace(os.Getenv("YTDLP_COOKIES"))
 
 	// Solo hace falta si el repositorio es privado: .update no puede bajar la
 	// release sin autenticarse. En un repo público se deja vacío.
@@ -1989,7 +1985,7 @@ func (app *App) initCommands() {
 		desc: "Configura el paquete y el autor del audio sticker", cat: "Multimedia", run: (*msgCtx).cmdSetAudioSticker})
 	add(&command{name: "play", aliases: []string{"mp3", "audio", "album", "cancion", "canción", "mp3b", "disco", "song", "yt", "ytmp3"}, usage: ".play <texto o enlace>",
 		desc: "Descarga audio MP3 (YouTube/TikTok/Facebook)", cat: "Descargas", run: (*msgCtx).cmdPlay})
-	add(&command{name: "video", aliases: []string{"mp4", "dl", "ytmp4"}, usage: ".video <enlace> [360|480|720]",
+	add(&command{name: "video", aliases: []string{"mp4", "dl", "ytmp4", "play2"}, usage: ".video <enlace> [360|480|720]",
 		desc: "Descarga video MP4 hasta 720p", cat: "Descargas", run: (*msgCtx).cmdVideo})
 	add(&command{name: "tiktok", aliases: []string{"tt"}, usage: ".tiktok <enlace> [360|480|720]",
 		desc: "Descarga un video de TikTok", cat: "Descargas", run: (*msgCtx).cmdTikTok})
@@ -3428,12 +3424,6 @@ func (c *msgCtx) cmdPlay()  { c.downloadMedia(false) }
 func (c *msgCtx) cmdVideo() { c.downloadMedia(true) }
 
 func (c *msgCtx) downloadMedia(video bool) {
-	var ytRes *ytResult
-	cmdName := "play"
-	if video {
-		cmdName = "video"
-	}
-
 	arg := strings.TrimSpace(c.args)
 	height := 480
 	if video {
@@ -3449,52 +3439,51 @@ func (c *msgCtx) downloadMedia(video bool) {
 		}
 	}
 	if arg == "" {
+		cmdName := "play"
+		if video {
+			cmdName = "video"
+		}
 		c.reply("Uso: " + c.app.findCommand(cmdName).usage)
 		return
 	}
 
-	target, search, platform := resolveTarget(arg)
-	if platform == "Kwai" {
-		c.reply("⚠️ *Kwai* no está soportado: yt-dlp no tiene extractor para kwai.com.\nMándame un enlace de YouTube, TikTok o Facebook.")
-		return
-	}
-
-	// TikTok se puede bajar en Go puro, así que en un hosting sin yt-dlp
-	// igual funciona. Kwai y Pinterest tampoco lo necesitan.
-	if platform == "TikTok" && video {
-		if _, err := exec.LookPath(ytdlpPath); err != nil {
-			c.tiktokDirectDownload(target)
+	target, _, platform := resolveTarget(arg)
+	switch platform {
+	case "YouTube":
+		// Siempre por API: sin yt-dlp, ffmpeg ni binarios externos.
+		c.youtubeAPI(video, height, arg)
+	case "TikTok":
+		if !video {
+			c.noAudioAPI("TikTok")
 			return
 		}
-	}
-
-	bin, err := exec.LookPath(ytdlpPath)
-	if err != nil {
-		// Se instala solo de fondo para la próxima; mientras tanto se usa el
-		// camino que no lo necesita.
-		ensureTool("yt-dlp")
-		// Sin yt-dlp se usan las APIs gratuitas (YOSOYYO y TubeAPI), que tampoco
-		// necesitan instalar nada: es lo que hace el bot de Python.
-		if platform == "YouTube" {
-			c.youtubeAPI(video, height, target)
+		c.tiktokAPIDownload(target)
+	case "Facebook":
+		if !video {
+			c.noAudioAPI("Facebook")
 			return
 		}
-		c.reply("❌ Falta *yt-dlp* para descargar de " + platform + ".\n\nSin instalarlo funcionan: *.tiktok*, *.instagram*, *.facebook*, *.spotify*, *.spotifydl*, *.mediafire*, *.pinterest* y *.play*/*.video* de YouTube.")
-		return
-	}
-
-	// Si es una búsqueda de YouTube, resolvemos el primer resultado con el API
-	// rápido de Gura en vez de dejar que yt-dlp busque (más lento y menos
-	// estable). Si falla, se cae al comportamiento anterior (yt-dlp search).
-	if search && platform == "YouTube" {
-		if res, err := guraYTSearch(arg); err == nil && len(res) > 0 {
-			r := res[0]
-			target = r.link
-			search = false
-			ytRes = &r
+		c.facebookAPIDownload(target)
+	case "Instagram":
+		if !video {
+			c.noAudioAPI("Instagram")
+			return
 		}
+		c.instagramAPIDownload(target)
+	case "X":
+		c.reply("❌ X/Twitter no tiene API de descarga en este bot. Para video usa YouTube, TikTok, Facebook o Instagram.")
+	default:
+		c.reply("❌ No reconozco ese enlace. `.play` y `.play2` usan APIs: YouTube, TikTok, Facebook e Instagram.")
 	}
+}
 
+// noAudioAPI explica que el audio de las APIs solo existe para YouTube.
+func (c *msgCtx) noAudioAPI(platform string) {
+	c.reply("🎧 El audio por API solo está disponible para YouTube.\nPara *" + platform + "* usa `.play2 <enlace>` (video) o el comando dedicado.")
+}
+
+// tiktokAPIDownload baja el video con la API de tikwm, sin yt-dlp.
+func (c *msgCtx) tiktokAPIDownload(link string) {
 	select {
 	case downloadSem <- struct{}{}:
 		defer func() { <-downloadSem }()
@@ -3503,97 +3492,85 @@ func (c *msgCtx) downloadMedia(video bool) {
 		return
 	}
 
-	if search {
-		c.reply(fmt.Sprintf("🔎 Buscando en YouTube: *%s*", clampText(arg, 120)))
-	} else if platform == "YouTube" {
-		if ytRes != nil {
-			c.youtubeNotice(*ytRes, video, height)
-		} else {
-			c.youtubeNotice(ytResult{id: youtubeID(target)}, video, height)
+	c.reply("⬇️ Descargando de *TikTok*...")
+	items, caption, err := tikwmVideo(link)
+	if err != nil {
+		c.reply("❌ " + clampText(err.Error(), 500))
+		return
+	}
+	if err := c.sendMediaItems(items, clampText(caption, 200)); err != nil {
+		c.reply("❌ No pude enviar el video: " + err.Error())
+	}
+}
+
+// facebookAPIDownload usa solo la API de YOSOYYO (nada de yt-dlp).
+func (c *msgCtx) facebookAPIDownload(link string) {
+	select {
+	case downloadSem <- struct{}{}:
+		defer func() { <-downloadSem }()
+	case <-time.After(20 * time.Second):
+		c.reply("⏳ Hay descargas en curso, espera un momento e intenta de nuevo.")
+		return
+	}
+
+	c.reply("⬇️ Descargando de *Facebook*...")
+	res, err := yosoJSON("/api/facebook", map[string]string{"url": link}, 120*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	result := jm(res)
+	links := jm(result["links"])
+	video := firstText(jtext(links["HD"]), jtext(links["SD"]))
+	if video == "" {
+		c.reply("❌ La API de Facebook no devolvió el video. Revisa que sea público.")
+		return
+	}
+	if err := c.sendVideoURL(video, "🎬 "+firstText(jtext(result["title"]), "Facebook")); err != nil {
+		c.fail(err)
+	}
+}
+
+// instagramAPIDownload usa solo la API de YOSOYYO (nada de yt-dlp).
+func (c *msgCtx) instagramAPIDownload(link string) {
+	select {
+	case downloadSem <- struct{}{}:
+		defer func() { <-downloadSem }()
+	case <-time.After(20 * time.Second):
+		c.reply("⏳ Hay descargas en curso, espera un momento e intenta de nuevo.")
+		return
+	}
+
+	c.reply("⬇️ Descargando de *Instagram*...")
+	res, err := yosoJSON("/api/instagram", map[string]string{"url": link}, 120*time.Second)
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	result := jm(res)
+	for _, entry := range ja(result["media"]) {
+		m := jm(entry)
+		if !strings.EqualFold(jtext(m["type"]), "video") {
+			continue
 		}
-	} else {
-		c.reply(fmt.Sprintf("⬇️ Descargando de *%s*...", platform))
-	}
-
-	dir, err := os.MkdirTemp(downloadRoot(), "dl-")
-	if err != nil {
-		c.reply("❌ No pude crear la carpeta temporal: " + err.Error())
-		return
-	}
-	defer os.RemoveAll(dir)
-
-	ctx, cancel := context.WithTimeout(context.Background(), downloadTimeout)
-	defer cancel()
-
-	out, runErr := exec.CommandContext(ctx, bin, downloadArgs(target, video, height, dir)...).CombinedOutput()
-	output := string(out)
-	info := parseDownloadOutput(output)
-
-	if info.path == "" {
-		switch {
-		case ctx.Err() != nil:
-			c.reply("⏱️ La descarga pasó de 5 minutos y la cancelé. Prueba con algo más corto.")
-		case isTooBig(output):
-			c.reply("📦 Supera el límite de tamaño. Prueba con menos calidad, por ejemplo `.video enlace 360`.")
-		case strings.Contains(strings.ToLower(output), "cookie"):
-			c.reply("🔒 Ese contenido necesita cookies. Exporta un `cookies.txt` y define `YTDLP_COOKIES` con su ruta.")
-		default:
-			msg := "❌ No pude descargarlo."
-			if tail := tailOutput(output, 600); tail != "" {
-				msg += "\n" + codeBlock(tail, 700)
-			} else if runErr != nil {
-				msg += "\n" + runErr.Error()
-			}
-			c.reply(msg)
+		u := jtext(m["url"])
+		if u == "" {
+			continue
+		}
+		data, err := fetchBytes(u, maxVideoSize)
+		if err != nil {
+			continue
+		}
+		caption := "🎬 " + firstText(jtext(result["title"]), "Instagram")
+		if user := jtext(result["username"]); user != "" {
+			caption += "\n👤 @" + user
+		}
+		if err := c.sendMediaItem(mediaItem{data: data, video: true, mime: "video/mp4", caption: caption}); err != nil {
+			c.fail(err)
 		}
 		return
 	}
-	defer os.Remove(info.path)
-
-	st, err := os.Stat(info.path)
-	if err != nil {
-		c.reply("❌ No encontré el archivo descargado: " + err.Error())
-		return
-	}
-
-	if info.duration <= 0 {
-		info.duration = probeDuration(info.path)
-	}
-
-	maxDur := maxAudioDur
-	if video {
-		maxDur = maxVideoDur
-	}
-	if info.duration > maxDur.Seconds() {
-		c.reply(fmt.Sprintf("⏱️ Dura *%s* y el máximo es *%d minutos*. Prueba con algo más corto.",
-			formatUptime(time.Duration(info.duration)*time.Second), int(maxDur.Minutes())))
-		return
-	}
-
-	limit := int64(maxAudioSize)
-	if video {
-		limit = maxVideoSize
-	}
-	if st.Size() > limit {
-		c.reply(fmt.Sprintf("📦 Pesa *%s* y el máximo es *%s*. Prueba con menos calidad o algo más corto.",
-			humanBytes(st.Size()), humanBytes(limit)))
-		return
-	}
-
-	data, err := os.ReadFile(info.path)
-	if err != nil {
-		c.reply("❌ No pude leer el archivo: " + err.Error())
-		return
-	}
-
-	if video {
-		err = c.sendVideoFile(data, info)
-	} else {
-		err = c.sendAudioFile(data, info)
-	}
-	if err != nil {
-		c.reply("❌ No pude enviar el archivo: " + err.Error())
-	}
+	c.reply("❌ La API de Instagram no devolvió un video en ese enlace.")
 }
 
 func (c *msgCtx) sendAudioFile(data []byte, info dlInfo) error {
@@ -3648,14 +3625,12 @@ func (c *msgCtx) sendVideoFile(data []byte, info dlInfo) error {
 const browserUA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
 var (
-	mediaHTTP    = &http.Client{Timeout: 90 * time.Second}
-	errTooBig    = errors.New("archivo demasiado grande")
-	pinImageRe   = regexp.MustCompile(`https://i\.pinimg\.com/(?:originals|\d+x)/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{32})\.(jpg|jpeg|png|webp|gif)"`)
-	pinVideoRe   = regexp.MustCompile(`https://v1\.pinimg\.com/videos/[^"\\\s]+?\.mp4`)
-	pinAnyRe     = regexp.MustCompile(`https://i\.pinimg\.com/(?:originals|\d+x)/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{32})\.(jpg|jpeg|png|webp|gif)`)
-	kwaiMp4Re    = regexp.MustCompile(`https://[^"\\\s]+?\.mp4[^"\\\s]*`)
-	tiktokPlayRe = regexp.MustCompile(`"playAddr":"([^"]+)"`)
-	tiktokDescRe = regexp.MustCompile(`"desc":"((?:[^"\\]|\\.)*)"`)
+	mediaHTTP  = &http.Client{Timeout: 90 * time.Second}
+	errTooBig  = errors.New("archivo demasiado grande")
+	pinImageRe = regexp.MustCompile(`https://i\.pinimg\.com/(?:originals|\d+x)/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{32})\.(jpg|jpeg|png|webp|gif)"`)
+	pinVideoRe = regexp.MustCompile(`https://v1\.pinimg\.com/videos/[^"\\\s]+?\.mp4`)
+	pinAnyRe   = regexp.MustCompile(`https://i\.pinimg\.com/(?:originals|\d+x)/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{32})\.(jpg|jpeg|png|webp|gif)`)
+	kwaiMp4Re  = regexp.MustCompile(`https://[^"\\\s]+?\.mp4[^"\\\s]*`)
 
 	htmlReplacer = strings.NewReplacer("&amp;", "&", "&quot;", "\"", "&#39;", "'", "&lt;", "<", "&gt;", ">")
 )
@@ -3945,126 +3920,6 @@ func (c *msgCtx) cmdKwai() {
 	}
 
 	if err := c.sendMediaItems([]mediaItem{{data: data, video: true, mime: "video/mp4"}}, clampText(pageTitle(string(page)), 200)); err != nil {
-		c.reply("❌ No pude enviar el video: " + err.Error())
-	}
-}
-
-// tiktokVideoURL saca el playAddr del JSON que TikTok incrusta en la página.
-func tiktokVideoURL(page string) string {
-	m := tiktokPlayRe.FindStringSubmatch(page)
-	if len(m) != 2 {
-		return ""
-	}
-	u := decodeJSString(m[1])
-	if strings.HasPrefix(u, "http") {
-		return u
-	}
-	return ""
-}
-
-// tiktokCaption saca la descripción del video (el <title> es genérico).
-func tiktokCaption(page string) string {
-	m := tiktokDescRe.FindStringSubmatch(page)
-	if len(m) != 2 {
-		return ""
-	}
-	s := decodeJSString(m[1])
-	if unq, err := strconv.Unquote(`"` + s + `"`); err == nil {
-		s = unq
-	}
-	return strings.TrimSpace(s)
-}
-
-// decodeJSString deshace los escapes que TikTok mete en el JSON embebido.
-func decodeJSString(s string) string {
-	return strings.NewReplacer(
-		`\u002F`, "/", `\u002f`, "/",
-		`\u0026`, "&", `\u003D`, "=", `\u003F`, "?",
-		`\/`, "/", "&amp;", "&",
-	).Replace(s)
-}
-
-// tiktokDirect baja el video sin yt-dlp: pide la página con cookies (TikTok
-// firma el CDN contra la sesión) y luego el MP4 con Referer.
-func tiktokDirect(link string) ([]byte, string, error) {
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		return nil, "", err
-	}
-	cl := &http.Client{Timeout: 2 * time.Minute, Jar: jar}
-
-	req, err := http.NewRequest(http.MethodGet, link, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	req.Header.Set("User-Agent", browserUA)
-	req.Header.Set("Accept-Language", "es-ES,es;q=0.9,en;q=0.8")
-	resp, err := cl.Do(req)
-	if err != nil {
-		return nil, "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("la página respondió HTTP %d", resp.StatusCode)
-	}
-	page, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return nil, "", err
-	}
-
-	src := tiktokVideoURL(string(page))
-	if src == "" {
-		return nil, "", errors.New("no encontré el video en la página (privado, eliminado o bloqueado en tu región)")
-	}
-
-	req2, err := http.NewRequest(http.MethodGet, src, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	req2.Header.Set("User-Agent", browserUA)
-	req2.Header.Set("Referer", "https://www.tiktok.com/")
-	resp2, err := cl.Do(req2)
-	if err != nil {
-		return nil, "", err
-	}
-	defer resp2.Body.Close()
-	if resp2.StatusCode != http.StatusOK && resp2.StatusCode != http.StatusPartialContent {
-		return nil, "", fmt.Errorf("el CDN respondió HTTP %d", resp2.StatusCode)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(resp2.Body, maxVideoSize+1))
-	if err != nil {
-		return nil, "", err
-	}
-	if int64(len(data)) > maxVideoSize {
-		return nil, "", errTooBig
-	}
-	if len(data) < 1024 {
-		return nil, "", errors.New("el archivo vino vacío")
-	}
-	return data, tiktokCaption(string(page)), nil
-}
-
-func (c *msgCtx) tiktokDirectDownload(link string) {
-	select {
-	case downloadSem <- struct{}{}:
-		defer func() { <-downloadSem }()
-	case <-time.After(20 * time.Second):
-		c.reply("⏳ Hay descargas en curso, espera un momento e intenta de nuevo.")
-		return
-	}
-
-	c.reply("⬇️ Descargando de *TikTok*...")
-	data, caption, err := tiktokDirect(link)
-	if err != nil {
-		if errors.Is(err, errTooBig) {
-			c.reply("📦 El video supera el límite de *50 MB*.")
-		} else {
-			c.reply("❌ No pude descargar el video: " + err.Error())
-		}
-		return
-	}
-	if err := c.sendMediaItems([]mediaItem{{data: data, video: true, mime: "video/mp4"}}, clampText(caption, 200)); err != nil {
 		c.reply("❌ No pude enviar el video: " + err.Error())
 	}
 }
@@ -4393,55 +4248,6 @@ func pinterestSearchJina(q string) ([]string, error) {
 	return urls, nil
 }
 
-// downloadArgs arma la invocación de yt-dlp. Es pura para poder probarla.
-func downloadArgs(target string, video bool, height int, dir string) []string {
-	args := []string{
-		"--no-playlist", "--no-progress", "--restrict-filenames",
-		"--socket-timeout", "15", "--retries", "3",
-		"-o", filepath.Join(dir, "%(id)s.%(ext)s"),
-		"--print", "after_move:FILE:%(filepath)s",
-		"--print", "after_move:DUR:%(duration)s",
-		"--print", "after_move:TITLE:%(title)s",
-	}
-	if ytdlpCookies != "" {
-		if _, err := os.Stat(ytdlpCookies); err == nil {
-			args = append(args, "--cookies", ytdlpCookies)
-		}
-	}
-	if video {
-		args = append(args,
-			"-f", fmt.Sprintf("bv*[height<=%d]+ba/b[height<=%d]/b", height, height),
-			"--merge-output-format", "mp4",
-			"--max-filesize", "50M",
-		)
-	} else {
-		args = append(args,
-			"-x", "--audio-format", "mp3", "--audio-quality", "128K",
-			"--embed-metadata",
-			"--max-filesize", "24M",
-		)
-	}
-	return append(args, target)
-}
-
-func parseDownloadOutput(out string) dlInfo {
-	var info dlInfo
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, "FILE:"):
-			info.path = strings.TrimSpace(strings.TrimPrefix(line, "FILE:"))
-		case strings.HasPrefix(line, "DUR:"):
-			if f, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimPrefix(line, "DUR:")), 64); err == nil {
-				info.duration = f
-			}
-		case strings.HasPrefix(line, "TITLE:"):
-			info.title = strings.TrimSpace(strings.TrimPrefix(line, "TITLE:"))
-		}
-	}
-	return info
-}
-
 func resolveTarget(raw string) (target string, search bool, platform string) {
 	t := strings.TrimSpace(raw)
 	if t == "" {
@@ -4480,12 +4286,7 @@ func detectPlatform(raw string) string {
 	return "ese enlace"
 }
 
-func isTooBig(out string) bool {
-	l := strings.ToLower(out)
-	return strings.Contains(l, "max-filesize") || strings.Contains(l, "larger than") || strings.Contains(l, "file is larger")
-}
-
-// probeDuration saca la duración con ffprobe (viene con ffmpeg) si yt-dlp no la dio.
+// probeDuration saca la duración con ffprobe (viene con ffmpeg) si no vino en los metadatos.
 func probeDuration(path string) float64 {
 	bin, err := exec.LookPath("ffprobe")
 	if err != nil {
@@ -7261,7 +7062,7 @@ func (c *msgCtx) cmdYTMusic() {
 	c.reply(clampText(strings.Join(lines, "\n"), 3500))
 }
 
-// ── YouTube sin yt-dlp: YOSOYYO /api/youtube/v2 y TubeAPI ──
+// ── YouTube por API: YOSOYYO /api/youtube/v2 y TubeAPI ──
 
 var (
 	ytLinkRe = regexp.MustCompile(`(?i)((?:https?://)?(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/\S+)`)
@@ -10558,15 +10359,13 @@ func toolPackage(tool string) string {
 		return "ffmpeg"
 	case "termux-battery-status":
 		return "termux-api"
-	case "yt-dlp":
-		return "yt-dlp"
 	}
 	return ""
 }
 
 // ensureDeps se llama al arrancar y lanza de fondo la instalación de lo que
-// falte. `ffmpeg` y `yt-dlp` son descargas grandes, así que se instalan cuando
-// un comando los necesita por primera vez (ensureTool) y no al encender.
+// falte. `ffmpeg` es una descarga grande, así que se instala cuando un comando
+// lo necesita por primera vez (ensureTool) y no al encender.
 func ensureDeps() {
 	if pkgBin() == "" {
 		return
