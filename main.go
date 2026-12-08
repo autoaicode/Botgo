@@ -16,7 +16,6 @@
 //	AI_BASE_URL      base OpenAI-compatible (por defecto https://api.z.ai/api/paas/v4)
 //	AI_MODEL         modelo por defecto (por defecto glm-4.5-air)
 //	AI_MODELS        modelos permitidos, separados por coma
-//	AI_DAILY_LIMIT   usos de .ai por usuario y día (por defecto 30)
 //	AUTO_UPDATE      on u off: instala sola la última release (por defecto on)
 //	UPDATE_INTERVAL  horas entre comprobaciones de versión (por defecto 6)
 //	GITHUB_TOKEN     token de solo lectura si el repositorio es privado
@@ -99,7 +98,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.24.5"
+	botVersion = "1.24.6"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -108,21 +107,8 @@ const (
 	updateCheckEvery = 6 * time.Hour
 	updateFirstCheck = 90 * time.Second
 
-	// Rendimiento: mensajes procesados en paralelo y tamaño de la cola.
-	workerCount = 8
-	queueSize   = 512
-
-	// Retraso humano antes de contestar (aleatorio entre estos dos valores).
-	// En Termux no se aplica: ahí manda el modo adaptativo por carga.
-	minReplyDelay = 2 * time.Second
-	maxReplyDelay = 5 * time.Second
-
-	// Modo adaptativo de Termux: del 100 % al 50 % no hay espera ni cola; desde
-	// 50 % hacia abajo se limita, y en 10 % o menos está el mínimo (3 s).
-	termuxFullPerf = 50
-	termuxMinPerf  = 10
-	termuxMaxDelay = 3 * time.Second
-	termuxMaxSlots = 16
+	// Sin cola, sin espera y sin límite de comandos en paralelo: cada mensaje
+	// se atiende en su propia goroutine y la respuesta sale de una.
 
 	sessionDir = "sessions"
 
@@ -134,7 +120,6 @@ const (
 	maxVideoSize = 50 << 20
 	maxAudioDur  = 15 * time.Minute
 	maxVideoDur  = 15 * time.Minute
-	maxDownloads = 2
 
 	// Prefijos válidos. Solo se aceptan estos caracteres: así un PREFIX mal
 	// escrito nunca convierte un texto normal ("mping") en comando.
@@ -162,11 +147,10 @@ var (
 	prefixes    = parsePrefixes(envOr("PREFIX", defaultPrefixes))
 	warnMax     = envInt("WARN_LIMIT", 3)
 
-	aiKey        = strings.TrimSpace(os.Getenv("AI_API_KEY"))
-	aiBase       = strings.TrimRight(envOr("AI_BASE_URL", "https://api.z.ai/api/paas/v4"), "/")
-	aiModel      = envOr("AI_MODEL", "glm-4.5-air")
-	aiModels     = splitList(envOr("AI_MODELS", "glm-4.5-air,glm-4.6"))
-	aiDailyLimit = envInt("AI_DAILY_LIMIT", 30)
+	aiKey    = strings.TrimSpace(os.Getenv("AI_API_KEY"))
+	aiBase   = strings.TrimRight(envOr("AI_BASE_URL", "https://api.z.ai/api/paas/v4"), "/")
+	aiModel  = envOr("AI_MODEL", "glm-4.5-air")
+	aiModels = splitList(envOr("AI_MODELS", "glm-4.5-air,glm-4.6"))
 
 	httpClient = &http.Client{Timeout: 20 * time.Second}
 
@@ -178,13 +162,9 @@ var (
 	autoUpdate  = !updateOff(envOr("AUTO_UPDATE", "on"))
 	updateEvery = time.Duration(envInt("UPDATE_INTERVAL", int(updateCheckEvery.Hours()))) * time.Hour
 
-	// Descargas concurrentes máximas (protege datos y CPU del teléfono).
-	downloadSem = make(chan struct{}, maxDownloads)
-
 	// Lookup O(1) de prefijos ASCII (el caso normal) sin recorrer el slice.
 	prefixFast [128]bool
 
-	jobs     chan *events.Message
 	stopping atomic.Bool
 )
 
@@ -256,9 +236,6 @@ func main() {
 	}
 
 	printBootBanner()
-	if isTermux() {
-		fmt.Println("🌊 Modo adaptativo: del 100% al 50% de rendimiento no hay límites ni colas; desde 50% hacia abajo, hasta 3 s de espera.")
-	}
 
 	if runtime.GOOS == "android" {
 		fmt.Println("📱 Termux detectado. Para dejarlo encendido: `termux-wake-lock` (y desactiva la optimización de batería para Termux).")
@@ -322,7 +299,6 @@ func main() {
 	app.initCommands()
 
 	client.AddEventHandler(app.onEvent)
-	startWorkers(app)
 
 	if aiKey != "" && !aiModelAllowed() {
 		fmt.Printf("⚠️  AI_MODEL=%q no está en AI_MODELS (%s); .ai quedará desactivado.\n", aiModel, strings.Join(aiModels, ", "))
@@ -362,7 +338,6 @@ func main() {
 	<-stop
 
 	stopping.Store(true)
-	close(jobs)
 	client.Disconnect()
 	hud.shutdown()
 	fmt.Println("\n👋 Bot detenido.")
@@ -668,7 +643,7 @@ func (app *App) autoReplyFind(chat types.JID, text string) (string, bool) {
 	return r, ok
 }
 
-// aiTake cuenta un uso de .ai y devuelve (usos de hoy, permitido).
+// aiTake cuenta un uso de .ai y devuelve los usos de hoy.
 func (app *App) autoReplies(chat types.JID) []string {
 	app.autoReplyFind(chat, "\x00") // fuerza la carga en caché si hace falta
 	app.replyMu.RLock()
@@ -680,15 +655,15 @@ func (app *App) autoReplies(chat types.JID) []string {
 	return keys
 }
 
-func (app *App) aiTake(user string) (int, bool) {
+func (app *App) aiTake(user string) int {
 	day := time.Now().Format("2006-01-02")
 	app.exec(`INSERT INTO ai_uso (usuario, dia, total) VALUES (?, ?, 1)
 		ON CONFLICT(usuario, dia) DO UPDATE SET total = total + 1`, user, day)
 	var total int
 	if err := app.db.QueryRow(`SELECT total FROM ai_uso WHERE usuario = ? AND dia = ?`, user, day).Scan(&total); err != nil {
-		return 0, false
+		return 0
 	}
-	return total, total <= aiDailyLimit
+	return total
 }
 
 func (app *App) exec(query string, args ...any) {
@@ -824,6 +799,14 @@ type consoleHUD struct {
 	// vuelva la red.
 	offline         bool
 	offlineNotified bool
+
+	// Animación especial de actualización: barra de progreso y tiburón.
+	updating   bool
+	updTag     string
+	updFrom    string
+	updStep    string
+	updPct     int
+	updStarted time.Time
 }
 
 var hud = newConsoleHUD()
@@ -1001,6 +984,10 @@ func (h *consoleHUD) draw() {
 	memUsed, memTotal := h.memUsed, h.memTotal
 	heapBytes, goroutines := h.heapBytes, h.goroutines
 	loadAvg, hasDevice := h.loadAvg, h.hasDevice
+	updating := h.updating
+	updTag, updFrom, updStep := h.updTag, h.updFrom, h.updStep
+	updPct := h.updPct
+	updFor := now.Sub(h.updStarted)
 	h.mu.Unlock()
 
 	width, inner := hudLayout()
@@ -1009,7 +996,57 @@ func (h *consoleHUD) draw() {
 
 	// Los mensajes van en su propia tarjeta, sin animación: al terminar se
 	// borra y vuelve la pantalla de espera animada.
-	if cur != nil {
+	if updating {
+		// Animación especial de actualización: el tiburón nada hacia la versión
+		// nueva mientras la barra avanza con la descarga real.
+		title := "⬆️ " + botName + " · actualizando"
+		if updTag != "" {
+			title += " a " + updTag
+		}
+		b.WriteString(clrCyan + hudTop(title, width) + clrReset + "\n")
+		step := updStep
+		if step == "" {
+			step = "Preparando la actualización"
+		}
+		for i, ln := range hudWrap(step, inner-2) {
+			prefix := "  " + clrCyan + "│" + clrReset + " "
+			if i == 0 {
+				b.WriteString(prefix + clrPink + clrBold + hudSpinner(frame) + clrReset + " " + clrPink + clrBold + ln + clrReset + "\n")
+			} else {
+				b.WriteString(prefix + "  " + clrPink + ln + clrReset + "\n")
+			}
+		}
+		bar := inner - 12
+		if bar > 40 {
+			bar = 40
+		}
+		if bar < 12 {
+			bar = 12
+		}
+		for _, ln := range hudWrap("🦈 "+hudUpdateBar(updPct, bar, frame), inner) {
+			b.WriteString("  " + clrCyan + "│" + clrReset + " " + ln + "\n")
+		}
+		wave := inner - 1
+		if wave > 60 {
+			wave = 60
+		}
+		if wave > 0 {
+			if bubbles := hudBubbles(frame, wave); strings.TrimSpace(bubbles) != "" {
+				b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrCyan + bubbles + clrReset + "\n")
+			}
+			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrCyan + hudWave(frame, wave) + clrReset + "\n")
+		}
+		if updFrom != "" && updTag != "" {
+			for _, ln := range hudWrap("📦 v"+updFrom+"  →  "+updTag+"  ·  ⏱ "+formatUptime(updFor), inner) {
+				b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
+			}
+		}
+		b.WriteString(clrCyan + hudBottom(width) + clrReset + "\n")
+		b.WriteString("\n")
+		for _, ln := range hudWrap("🦈 aaa~ · instalando la versión nueva, no cierres la consola 💙", width-2) {
+			b.WriteString("  " + clrPink + ln + clrReset + "\n")
+		}
+	} else if cur != nil {
 		title := "🦈 mensaje · " + cur.at.Format("15:04:05")
 		if queued > 0 {
 			title += fmt.Sprintf(" · %d en cola", queued)
@@ -1110,12 +1147,6 @@ func (h *consoleHUD) draw() {
 				b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
 			}
 		}
-		if isTermux() {
-			perf := termuxPerf()
-			for _, ln := range hudWrap(fmt.Sprintf("🌊 Rendimiento %d%% · %s", perf, termuxPaceLabel(perf)), inner) {
-				b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrPink + ln + clrReset + "\n")
-			}
-		}
 		for _, ln := range hudWrap(fmt.Sprintf("🧠 %s · ⚙️ %d gorutinas · %d núcleos", hudBytes(heapBytes), goroutines, runtime.NumCPU()), inner) {
 			b.WriteString("  " + clrCyan + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
 		}
@@ -1174,7 +1205,13 @@ func hudCells(s string) int {
 	esc := false
 	for _, r := range s {
 		if esc {
-			if r >= '@' && r <= '~' {
+			// Secuencia CSI: ESC "[" parámetros y un byte final (la letra del
+			// color). El "[" no puede cerrar la secuencia o se contarían los
+			// números del color como si fueran texto.
+			switch {
+			case r == '[':
+			case r >= 0x30 && r <= 0x3F:
+			case r >= 0x40 && r <= 0x7E:
 				esc = false
 			}
 			continue
@@ -1400,6 +1437,109 @@ func hudSpinner(frame int) string {
 	return string(hudSpinFrames[frame%len(hudSpinFrames)])
 }
 
+// updateStart enciende la animación especial de actualización en la consola.
+// Sin animación (consola redirigida) deja una línea de texto y el porcentaje.
+func (h *consoleHUD) updateStart(tag, from, step string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.updating = true
+	h.updTag, h.updFrom, h.updStep = tag, from, step
+	h.updPct = -1
+	h.updStarted = time.Now()
+	enabled := h.enabled
+	h.mu.Unlock()
+	if enabled {
+		h.activate()
+		return
+	}
+	fmt.Printf("⬆️  Actualizando de v%s a %s...\n", from, firstText(tag, "la última versión"))
+}
+
+// updateStep cambia el texto del paso actual de la actualización.
+func (h *consoleHUD) updateStep(step string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.updStep = step
+	enabled := h.enabled
+	h.mu.Unlock()
+	if !enabled {
+		fmt.Println("   " + step)
+	}
+}
+
+// updatePercent mueve la barra con el porcentaje real de la descarga. Con la
+// consola sin animación imprime el avance en la misma línea.
+func (h *consoleHUD) updatePercent(pct int) {
+	if h == nil {
+		return
+	}
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	h.mu.Lock()
+	changed := pct/10 != h.updPct/10
+	h.updPct = pct
+	tag, enabled := h.updTag, h.enabled
+	h.mu.Unlock()
+	if !enabled && changed {
+		fmt.Printf("\r   📥 Descargando %s: %d%%", firstText(tag, "el binario"), pct)
+		if pct >= 100 {
+			fmt.Println()
+		}
+	}
+}
+
+// updateDone apaga la animación y deja la consola como estaba.
+func (h *consoleHUD) updateDone() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.updating = false
+	h.updPct = -1
+	h.mu.Unlock()
+}
+
+// hudUpdateBar pinta la barra de la actualización con el tiburón nadando: si el
+// porcentaje se conoce la barra avanza; si no, una ola recorre el agua.
+func hudUpdateBar(pct, n, frame int) string {
+	if n < 8 {
+		n = 8
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	if pct < 0 {
+		// Sin tamaño total: una ola recorre el agua mientras se descarga.
+		cells := []rune(strings.Repeat("░", n))
+		cells[frame%n] = '≈'
+		return "[" + clrDim + string(cells) + clrReset + "] " + clrPink + "···" + clrReset
+	}
+	filled := int(math.Round(float64(pct) / 100 * float64(n)))
+	if filled > n {
+		filled = n
+	}
+	// Chispa que corre por la parte llena, como burbujas del tiburón.
+	spark := -1
+	if filled > 0 {
+		spark = (frame / 2) % filled
+	}
+	body := clrPink + strings.Repeat("█", filled) + clrReset
+	if spark >= 0 {
+		body = clrPink + strings.Repeat("█", spark) + clrCyan + "▓" + clrReset +
+			clrPink + strings.Repeat("█", filled-spark-1) + clrReset
+	}
+	return "[" + body + clrDim + strings.Repeat("░", n-filled) + clrReset + "] " +
+		clrPink + clrBold + fmt.Sprintf("%3d%%", pct) + clrReset
+}
+
 // hudWave dibuja una ola que se desplaza y un tiburón que la surca de lado a
 // lado, el detalle marinero de la consola.
 // hudNetBars dibuja la señal que sube y baja mientras se reconecta.
@@ -1510,17 +1650,9 @@ func (app *App) onEvent(evt any) {
 		if logMessages && !v.Info.IsFromMe {
 			logIncoming(v.Info, v.Message)
 		}
-		// En Termux no hay cola fija: cada mensaje sale en su propia goroutine
-		// y el modo adaptativo decide la espera según la carga del teléfono.
-		if isTermux() {
-			go app.runAdaptive(v)
-			return
-		}
-		select {
-		case jobs <- v:
-		case <-time.After(time.Second):
-			fmt.Println("⚠️  Cola de mensajes llena, se descartó uno.")
-		}
+		// Sin cola ni workers: cada mensaje sale ya en su propia goroutine, así
+		// el bot contesta de una aunque lleguen muchos a la vez.
+		go app.handleAsync(v)
 
 	case *events.GroupInfo:
 		// Si acaban de meter el bot en el grupo, se activa ahí: así responde
@@ -1548,27 +1680,16 @@ func (app *App) onEvent(evt any) {
 	}
 }
 
-// startWorkers limita la concurrencia: ninguna ráfaga de mensajes puede crear
-// goroutines sin control ni tumbar la memoria del bot. En Termux esto no se
-// usa: el modo adaptativo atiende cada mensaje aparte según la carga.
-func startWorkers(app *App) {
-	startTermuxLoad()
-	jobs = make(chan *events.Message, queueSize)
-	for range workerCount {
-		go func() {
-			for evt := range jobs {
-				func() {
-					defer func() {
-						if r := recover(); r != nil {
-							fmt.Println("⚠️  Error procesando un mensaje:", r)
-							reportError("mensaje", fmt.Errorf("panic: %v\n%s", r, debug.Stack()))
-						}
-					}()
-					app.handleMessage(evt)
-				}()
-			}
-		}()
-	}
+// handleAsync atiende un mensaje en su propia goroutine: sin cola, sin workers
+// y sin espera. El recover evita que un comando roto se lleve el bot.
+func (app *App) handleAsync(evt *events.Message) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Println("⚠️  Error procesando un mensaje:", r)
+			reportError("mensaje", fmt.Errorf("panic: %v\n%s", r, debug.Stack()))
+		}
+	}()
+	app.handleMessage(evt)
 }
 
 // startNetWatch es el parche para cuando el celular se queda sin Internet:
@@ -1590,196 +1711,15 @@ func startNetWatch(app *App) {
 	}()
 }
 
-// ─────────────────── Modo adaptativo de Termux ───────────────────
-//
-// La velocidad depende del rendimiento disponible del teléfono: del 100 % al
-// 50 % no hay espera artificial ni cola y varios comandos corren a la vez. Por
-// debajo del 50 % se suma una espera proporcional y se reduce la concurrencia,
-// hasta el mínimo en 10 % o menos: 3 s de espera y la concurrencia más baja.
-// El tope de 3 s manda incluso sobre ese límite: si se agota la espera, el
-// mensaje sigue igual, así que la concurrencia mínima es un objetivo suave.
+// ─────────────────────────── Detección de Termux ───────────────────────────
 
-var (
-	termuxPerfVal  int64
-	termuxLoadOnce sync.Once
-	termuxGate     adaptiveGate
-)
-
-// isTermux detecta Termux por sus variables y por el binario android.
+// isTermux detecta Termux por sus variables y por el binario android. Solo se
+// usa para los avisos de la consola y para cerrar la app: la velocidad de
+// respuesta ya no depende de la carga del teléfono.
 func isTermux() bool {
 	return runtime.GOOS == "android" ||
 		os.Getenv("TERMUX_VERSION") != "" ||
 		strings.Contains(os.Getenv("PREFIX"), "com.termux")
-}
-
-// startTermuxLoad arranca el muestreo de carga cada segundo (solo Termux).
-func startTermuxLoad() {
-	if !isTermux() {
-		return
-	}
-	termuxLoadOnce.Do(func() { go termuxLoadLoop() })
-}
-
-func termuxLoadLoop() {
-	lastTotal, lastIdle, lastOK := readCPUTimes()
-	for range time.Tick(time.Second) {
-		total, idle, ok := readCPUTimes()
-		load := 0.0
-		if ok && lastOK && total > lastTotal {
-			dt := float64(total - lastTotal)
-			load = (dt - float64(idle-lastIdle)) / dt * 100
-		}
-		if ok {
-			lastTotal, lastIdle, lastOK = total, idle, true
-		}
-		// También cuenta la carga media normalizada por núcleo.
-		if la, ok := readLoadAvg(); ok && runtime.NumCPU() > 0 {
-			if norm := la / float64(runtime.NumCPU()) * 100; norm > load {
-				load = norm
-			}
-		}
-		perf := 100 - load
-		if perf < 0 {
-			perf = 0
-		}
-		if perf > 100 {
-			perf = 100
-		}
-		atomic.StoreInt64(&termuxPerfVal, int64(math.Round(perf)))
-	}
-}
-
-// termuxPerf devuelve el rendimiento disponible del teléfono (0 a 100).
-func termuxPerf() int {
-	perf := atomic.LoadInt64(&termuxPerfVal)
-	if perf < 0 {
-		return 0
-	}
-	if perf > 100 {
-		return 100
-	}
-	return int(perf)
-}
-
-// adaptiveDelay calcula la espera: 0 del 100 % al 50 %, hasta 3 s en 10 % o menos.
-func adaptiveDelay(perf int) time.Duration {
-	if perf >= termuxFullPerf {
-		return 0
-	}
-	if perf <= termuxMinPerf {
-		return termuxMaxDelay
-	}
-	frac := float64(termuxFullPerf-perf) / float64(termuxFullPerf-termuxMinPerf)
-	return time.Duration(frac * float64(termuxMaxDelay))
-}
-
-// adaptiveSlots calcula cuántos comandos corren juntos; 0 significa sin límite.
-func adaptiveSlots(perf int) int {
-	if perf >= termuxFullPerf {
-		return 0
-	}
-	if perf <= termuxMinPerf {
-		return 1
-	}
-	slots := int(math.Round(1 + float64(perf-termuxMinPerf)/float64(termuxFullPerf-termuxMinPerf)*float64(termuxMaxSlots-1)))
-	if slots < 1 {
-		slots = 1
-	}
-	return slots
-}
-
-// termuxPaceLabel resume el modo actual para la consola y #ping.
-func termuxPaceLabel(perf int) string {
-	if perf >= termuxFullPerf {
-		return "sin límites ni colas"
-	}
-	d := adaptiveDelay(perf)
-	if d < 100*time.Millisecond {
-		return fmt.Sprintf("espera %d ms", d.Milliseconds())
-	}
-	return fmt.Sprintf("espera %.1fs", d.Seconds())
-}
-
-// runAdaptive atiende un mensaje en su propia goroutine y aplica la espera y
-// el límite de concurrencia según la carga del teléfono.
-func (app *App) runAdaptive(evt *events.Message) {
-	defer func() {
-		if r := recover(); r != nil {
-			fmt.Println("⚠️  Error procesando un mensaje:", r)
-			reportError("mensaje", fmt.Errorf("panic: %v\n%s", r, debug.Stack()))
-		}
-	}()
-	perf := termuxPerf()
-	delay := adaptiveDelay(perf)
-	if delay > 0 {
-		time.Sleep(delay)
-	}
-	if slots := adaptiveSlots(perf); slots > 0 {
-		budget := termuxMaxDelay - delay
-		if budget < 0 {
-			budget = 0
-		}
-		if termuxGate.acquire(slots, budget) {
-			defer termuxGate.release()
-		}
-	}
-	app.handleMessage(evt)
-}
-
-// adaptiveGate limita cuántos mensajes corren juntos, pero nunca hace esperar
-// más del presupuesto indicado: si se agota, el mensaje sigue igual.
-type adaptiveGate struct {
-	mu     sync.Mutex
-	active int
-	wake   chan struct{}
-}
-
-// acquire espera a que haya un hueco como máximo "wait"; si se agota, devuelve
-// false para que el mensaje siga igual y nunca espere más de la cuenta.
-func (g *adaptiveGate) acquire(slots int, wait time.Duration) bool {
-	if slots <= 0 {
-		return false
-	}
-	if wait < 0 {
-		wait = 0
-	}
-	deadline := time.Now().Add(wait)
-	for {
-		g.mu.Lock()
-		if g.active < slots {
-			g.active++
-			g.mu.Unlock()
-			return true
-		}
-		if g.wake == nil {
-			g.wake = make(chan struct{})
-		}
-		wake := g.wake
-		g.mu.Unlock()
-
-		remain := time.Until(deadline)
-		if remain <= 0 {
-			return false
-		}
-		timer := time.NewTimer(remain)
-		select {
-		case <-wake:
-		case <-timer.C:
-		}
-		timer.Stop()
-	}
-}
-
-func (g *adaptiveGate) release() {
-	g.mu.Lock()
-	if g.active > 0 {
-		g.active--
-	}
-	if g.wake != nil {
-		close(g.wake)
-	}
-	g.wake = make(chan struct{})
-	g.mu.Unlock()
 }
 
 func (app *App) handleMessage(evt *events.Message) {
@@ -1943,11 +1883,10 @@ type msgCtx struct {
 	state *groupState
 	grp   *types.GroupInfo
 
-	text    string
-	cmd     string
-	args    string
-	delayed bool
-	reply   func(string)
+	text  string
+	cmd   string
+	args  string
+	reply func(string)
 
 	// progressID es el ID del primer mensaje de un comando largo (#update,
 	// #stop): el resto del flujo lo edita en vez de mandar mensajes sueltos.
@@ -2257,7 +2196,6 @@ func (c *msgCtx) cmdMenu() {
 		}
 		fmt.Println("⚠️  No pude enviar el menú con la imagen:", err)
 	}
-	c.delayOnce()
 	if _, err := sendText(c.client, c.chat, menu); err != nil {
 		fmt.Printf("⚠️  No se pudo enviar el menú a %s: %v\n", c.chat, err)
 	}
@@ -2379,10 +2317,6 @@ func (c *msgCtx) cmdPing() {
 	if bat := batteryLine(); bat != "" {
 		sb += "\n" + bat
 	}
-	if isTermux() {
-		perf := termuxPerf()
-		sb += fmt.Sprintf("\n• Termux: *%d%%* de rendimiento · %s", perf, termuxPaceLabel(perf))
-	}
 	// Un solo mensaje: se edita el "Midiendo latencia..." en vez de mandar otro.
 	c.editText(resp.ID, sb)
 }
@@ -2439,6 +2373,9 @@ func (c *msgCtx) cmdUpdate() {
 		return
 	}
 
+	hud.updateStart("", botVersion, "🔍 Buscando la versión más reciente")
+	defer hud.updateDone()
+
 	c.progressID = c.progress("🔄 Buscando la versión más reciente...")
 
 	root, err := os.Getwd()
@@ -2461,6 +2398,7 @@ func (c *msgCtx) cmdUpdate() {
 		return
 	}
 
+	hud.updateStep("📥 Descargando el código nuevo de GitHub")
 	pullOut, err := runCmd(root, "git", "pull", "--ff-only")
 	if err != nil {
 		c.say("❌ Error al descargar la actualización:\n" + codeBlock(pullOut+"\n"+err.Error(), 900))
@@ -2473,6 +2411,7 @@ func (c *msgCtx) cmdUpdate() {
 		return
 	}
 
+	hud.updateStep("⚙️ Compilando la versión nueva (esto tarda un poco)")
 	c.say("📦 Código nuevo descargado. Compilando...")
 
 	if out, err := runCmd(root, goBin, "mod", "tidy"); err != nil {
@@ -2492,6 +2431,7 @@ func (c *msgCtx) cmdUpdate() {
 		restartPath = newBin
 	}
 
+	hud.updateStep("♻️ Reiniciando el bot")
 	c.say(fmt.Sprintf("✅ Actualizado al último commit (%s).\n\n♻️ Reiniciando el bot...", shortHash(after)))
 	time.Sleep(500 * time.Millisecond)
 
@@ -2561,13 +2501,17 @@ func (c *msgCtx) updateFromRelease() {
 		return
 	}
 
+	hud.updateStart(tag, botVersion, "📥 Descargando el binario "+assetName)
+	defer hud.updateDone()
+
 	c.say("📥 Descargando " + tag + " (" + assetName + ")...")
 
 	tmp := exe + ".new"
-	if err := downloadReleaseAsset(assetURL, tmp); err != nil {
+	if err := downloadReleaseAssetProgress(assetURL, tmp, hud.updatePercent); err != nil {
 		c.say("❌ " + err.Error())
 		return
 	}
+	hud.updateStep("📦 Instalando " + tag)
 	if err := os.Rename(tmp, exe); err != nil {
 		_ = os.Remove(tmp)
 		c.say("❌ No pude reemplazar el ejecutable: " + err.Error())
@@ -2575,6 +2519,7 @@ func (c *msgCtx) updateFromRelease() {
 	}
 	updStatus.markApplied(tag)
 
+	hud.updateStep("♻️ Reiniciando el bot")
 	c.say(fmt.Sprintf("✅ Actualizado a %s.\n\n♻️ Reiniciando el bot...", tag))
 	time.Sleep(500 * time.Millisecond)
 	if err := restartSelf(exe); err != nil {
@@ -2681,6 +2626,12 @@ func fetchLatestRelease(timeout time.Duration) (tag, assetName, assetURL string,
 // downloadReleaseAsset baja el binario de la release a dst con permisos de
 // ejecución. Se limita a 200 MB por si la respuesta viniera mal.
 func downloadReleaseAsset(assetURL, dst string) error {
+	return downloadReleaseAssetProgress(assetURL, dst, nil)
+}
+
+// downloadReleaseAssetProgress es igual, pero avisa del porcentaje descargado
+// para que la consola dibuje la barra de la actualización.
+func downloadReleaseAssetProgress(assetURL, dst string, progress func(int)) error {
 	req, err := githubRequest(assetURL)
 	if err != nil {
 		return err
@@ -2700,7 +2651,11 @@ func downloadReleaseAsset(assetURL, dst string) error {
 	if err != nil {
 		return errors.New("no pude escribir junto al ejecutable: " + err.Error())
 	}
-	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, 200<<20))
+	pw := &progressWriter{w: f, total: resp.ContentLength, cb: progress}
+	n, copyErr := io.Copy(pw, io.LimitReader(resp.Body, 200<<20))
+	if copyErr == nil && progress != nil {
+		progress(100)
+	}
 	closeErr := f.Close()
 	if copyErr == nil {
 		copyErr = closeErr
@@ -2717,6 +2672,31 @@ func downloadReleaseAsset(assetURL, dst string) error {
 		return errors.New("no pude dar permisos al binario: " + err.Error())
 	}
 	return nil
+}
+
+// progressWriter cuenta los bytes escritos y avisa del porcentaje cuando cambia.
+type progressWriter struct {
+	w     io.Writer
+	total int64
+	done  int64
+	last  int
+	cb    func(int)
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	n, err := p.w.Write(b)
+	p.done += int64(n)
+	if p.cb != nil && p.total > 0 {
+		pct := int(p.done * 100 / p.total)
+		if pct > 100 {
+			pct = 100
+		}
+		if pct != p.last {
+			p.last = pct
+			p.cb(pct)
+		}
+	}
+	return n, err
 }
 
 // selfExecutable devuelve la ruta real del binario en ejecución. Con `go run`
@@ -2791,16 +2771,19 @@ func autoUpdateOnce() (tag string, applied bool, err error) {
 		return tag, false, fmt.Errorf("la versión %s no trae binario para %s/%s", tag, runtime.GOOS, runtime.GOARCH)
 	}
 
-	fmt.Printf("⬆️  Versión nueva: %s (actual v%s). Descargando %s...\n", tag, botVersion, assetName)
+	hud.updateStart(tag, botVersion, "📥 Descargando el binario "+assetName)
+	defer hud.updateDone()
 	tmp := exe + ".new"
-	if err := downloadReleaseAsset(assetURL, tmp); err != nil {
+	if err := downloadReleaseAssetProgress(assetURL, tmp, hud.updatePercent); err != nil {
 		return tag, false, err
 	}
+	hud.updateStep("📦 Instalando " + tag)
 	if err := os.Rename(tmp, exe); err != nil {
 		_ = os.Remove(tmp)
 		return tag, false, errors.New("no pude reemplazar el ejecutable: " + err.Error())
 	}
 	updStatus.markApplied(tag)
+	hud.updateStep("♻️ Reiniciando con " + tag)
 	if err := restartSelf(exe); err != nil {
 		return tag, false, errors.New("quedó instalada, pero no pude reiniciar solo (reinicia a mano): " + err.Error())
 	}
@@ -3260,7 +3243,6 @@ func applyStickerMetadata(webp []byte, packname, author string) []byte {
 // sendStickerAndAudio sube el sticker y su audio y los envía: primero el
 // sticker y después la nota de voz respondiendo a él.
 func (c *msgCtx) sendStickerAndAudio(webp, audio []byte, secs float64) error {
-	c.delayOnce()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
@@ -3372,7 +3354,6 @@ func (c *msgCtx) cmdAudioSticker() {
 }
 
 func (c *msgCtx) sendSticker(webp []byte) error {
-	c.delayOnce()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -3402,7 +3383,6 @@ func (c *msgCtx) sendImagePNG(png []byte, caption string) error {
 
 // sendImageData sube y manda una imagen con el mime indicado.
 func (c *msgCtx) sendImageData(data []byte, mime, caption string) error {
-	c.delayOnce()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -3496,14 +3476,6 @@ func (c *msgCtx) noAudioAPI(platform string) {
 
 // tiktokAPIDownload baja el video con la API de tikwm, sin yt-dlp.
 func (c *msgCtx) tiktokAPIDownload(link string) {
-	select {
-	case downloadSem <- struct{}{}:
-		defer func() { <-downloadSem }()
-	case <-time.After(20 * time.Second):
-		c.reply("⏳ Hay descargas en curso, espera un momento e intenta de nuevo.")
-		return
-	}
-
 	c.reply("⬇️ Descargando de *TikTok*...")
 	items, caption, err := tikwmVideo(link)
 	if err != nil {
@@ -3517,14 +3489,6 @@ func (c *msgCtx) tiktokAPIDownload(link string) {
 
 // facebookAPIDownload usa solo la API de YOSOYYO (nada de yt-dlp).
 func (c *msgCtx) facebookAPIDownload(link string) {
-	select {
-	case downloadSem <- struct{}{}:
-		defer func() { <-downloadSem }()
-	case <-time.After(20 * time.Second):
-		c.reply("⏳ Hay descargas en curso, espera un momento e intenta de nuevo.")
-		return
-	}
-
 	c.reply("⬇️ Descargando de *Facebook*...")
 	res, err := yosoJSON("/api/facebook", map[string]string{"url": link}, 120*time.Second)
 	if err != nil {
@@ -3545,14 +3509,6 @@ func (c *msgCtx) facebookAPIDownload(link string) {
 
 // instagramAPIDownload usa solo la API de YOSOYYO (nada de yt-dlp).
 func (c *msgCtx) instagramAPIDownload(link string) {
-	select {
-	case downloadSem <- struct{}{}:
-		defer func() { <-downloadSem }()
-	case <-time.After(20 * time.Second):
-		c.reply("⏳ Hay descargas en curso, espera un momento e intenta de nuevo.")
-		return
-	}
-
 	c.reply("⬇️ Descargando de *Instagram*...")
 	res, err := yosoJSON("/api/instagram", map[string]string{"url": link}, 120*time.Second)
 	if err != nil {
@@ -3700,7 +3656,6 @@ func imageSize(data []byte) (uint32, uint32) {
 // ── Álbum de WhatsApp ──
 
 func (c *msgCtx) sendMediaItem(it mediaItem) error {
-	c.delayOnce()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
@@ -3803,7 +3758,6 @@ func (c *msgCtx) sendMediaItems(items []mediaItem, caption string) error {
 		}
 	}
 
-	c.delayOnce()
 	parent, err := c.client.SendMessage(ctx, c.chat, &waE2E.Message{AlbumMessage: &waE2E.AlbumMessage{
 		ExpectedImageCount: proto.Uint32(images),
 		ExpectedVideoCount: proto.Uint32(videos),
@@ -3858,7 +3812,6 @@ func (c *msgCtx) sendMediaItems(items []mediaItem, caption string) error {
 		if _, err := c.client.SendMessage(ctx, c.chat, msg); err != nil {
 			return err
 		}
-		time.Sleep(450 * time.Millisecond)
 	}
 	return nil
 }
@@ -3898,14 +3851,6 @@ func (c *msgCtx) cmdKwai() {
 	target := arg
 	if !strings.HasPrefix(strings.ToLower(target), "http") {
 		target = "https://" + target
-	}
-
-	select {
-	case downloadSem <- struct{}{}:
-		defer func() { <-downloadSem }()
-	case <-time.After(20 * time.Second):
-		c.reply("⏳ Hay descargas en curso, espera un momento e intenta de nuevo.")
-		return
 	}
 
 	c.reply("⬇️ Descargando de *Kwai*...")
@@ -3993,14 +3938,6 @@ func (c *msgCtx) pinterestLink(raw string) {
 	target := raw
 	if !strings.HasPrefix(strings.ToLower(target), "http") {
 		target = "https://" + target
-	}
-
-	select {
-	case downloadSem <- struct{}{}:
-		defer func() { <-downloadSem }()
-	case <-time.After(20 * time.Second):
-		c.reply("⏳ Hay descargas en curso, espera un momento e intenta de nuevo.")
-		return
 	}
 
 	c.reply("⬇️ Descargando de *Pinterest*...")
@@ -4106,14 +4043,6 @@ func (c *msgCtx) pinterestSearch(q string) {
 		} else {
 			c.reply("🔍 No encontré resultados para *" + clampText(q, 120) + "*.")
 		}
-		return
-	}
-
-	select {
-	case downloadSem <- struct{}{}:
-		defer func() { <-downloadSem }()
-	case <-time.After(20 * time.Second):
-		c.reply("⏳ Hay descargas en curso, espera un momento e intenta de nuevo.")
 		return
 	}
 
@@ -4899,7 +4828,6 @@ func (c *msgCtx) sendRichMsg(demo *richDemo, msg *waE2E.Message) {
 	if msg == nil || !repliableChat(c.chat) {
 		return
 	}
-	c.delayOnce()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	extra := whatsmeow.SendRequestExtra{}
@@ -6214,7 +6142,6 @@ func (c *msgCtx) cmdEncuesta() {
 		opciones = opciones[:12]
 	}
 
-	c.delayOnce()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if _, err := c.client.SendMessage(ctx, c.chat, c.client.BuildPollCreation(pregunta, opciones, 1)); err != nil {
@@ -6295,11 +6222,7 @@ func (c *msgCtx) cmdAI() {
 		return
 	}
 
-	used, ok := c.app.aiTake(c.userKey)
-	if !ok {
-		c.reply(fmt.Sprintf("⏳ Llegaste al límite de *%d* usos de IA por hoy. Vuelve mañana.", aiDailyLimit))
-		return
-	}
+	used := c.app.aiTake(c.userKey)
 
 	presence(c.client, c.chat, types.ChatPresenceComposing)
 
@@ -6354,7 +6277,7 @@ func (c *msgCtx) cmdAI() {
 		c.reply("🤖 La IA no devolvió texto.")
 		return
 	}
-	c.reply(fmt.Sprintf("%s\n\n_🤖 %s · %d/%d usos hoy_", answer, aiModel, used, aiDailyLimit))
+	c.reply(fmt.Sprintf("%s\n\n_🤖 %s · %d usos hoy_", answer, aiModel, used))
 }
 
 // ─────────────────── APIs gratuitas (portadas de Bot.python) ───────────────────
@@ -6658,11 +6581,6 @@ func (c *msgCtx) sendDocumentFile(data []byte, name, caption, mimeType string) e
 
 // ── TikTok (tikwm.com): video sin marca de agua y búsqueda ──
 
-var tiktokGate struct {
-	sync.Mutex
-	last time.Time
-}
-
 func tikwmURL(u string) string {
 	u = strings.TrimSpace(u)
 	if strings.HasPrefix(u, "//") {
@@ -6675,13 +6593,6 @@ func tikwmURL(u string) string {
 }
 
 func tikwmGet(u string, xhr bool) (map[string]any, error) {
-	tiktokGate.Lock()
-	if wait := time.Until(tiktokGate.last.Add(1250 * time.Millisecond)); wait > 0 {
-		time.Sleep(wait)
-	}
-	tiktokGate.last = time.Now()
-	tiktokGate.Unlock()
-
 	headers := map[string]string{
 		"Accept":  "application/json, text/plain, */*",
 		"Referer": "https://www.tikwm.com/",
@@ -8057,17 +7968,9 @@ func firstFloat(values ...float64) float64 {
 
 // ─────────────────────────── Comandos: IA ───────────────────────────
 
-func (c *msgCtx) aiQuota() bool {
-	if _, ok := c.app.aiTake(c.userKey); !ok {
-		c.reply(fmt.Sprintf("⏳ Llegaste al límite de *%d* usos de IA por hoy. Vuelve mañana.", aiDailyLimit))
-		return false
-	}
-	return true
-}
-
 func (c *msgCtx) cmdDeepSeek() {
 	prompt, ok := c.needArg("deepseek")
-	if !ok || !c.aiQuota() {
+	if !ok {
 		return
 	}
 	presence(c.client, c.chat, types.ChatPresenceComposing)
@@ -8099,7 +8002,7 @@ func deepaiKey() string {
 
 func (c *msgCtx) cmdDeepAI() {
 	prompt, ok := c.needArg("deepai")
-	if !ok || !c.aiQuota() {
+	if !ok {
 		return
 	}
 	var buf bytes.Buffer
@@ -9278,8 +9181,8 @@ func (c *msgCtx) cmdInfo() {
 }
 
 func (c *msgCtx) cmdSalud() {
-	c.reply(fmt.Sprintf("🩺 *Estado del bot*\n\n• Versión: %s\n• Encendido: %s\n• Goroutines: %d\n• Mensajes en cola: %d/%d\n• Descargas activas: %d/%d\n• IA propia: %s",
-		botVersion, formatUptime(time.Since(startTime)), runtime.NumGoroutine(), len(jobs), queueSize, len(downloadSem), maxDownloads,
+	c.reply(fmt.Sprintf("🩺 *Estado del bot*\n\n• Versión: %s\n• Encendido: %s\n• Goroutines: %d\n• Cola de mensajes: sin cola, respuesta inmediata\n• Descargas: sin límite de simultáneas\n• IA propia: %s",
+		botVersion, formatUptime(time.Since(startTime)), runtime.NumGoroutine(),
 		map[bool]string{true: "configurada", false: "DeepSeek gratis"}[aiKey != ""]))
 }
 
@@ -10303,38 +10206,10 @@ func (c *msgCtx) cmdReplies() {
 
 // ─────────────────────────── Envío y presencia ───────────────────────────
 
-func (c *msgCtx) delayOnce() {
-	if c.delayed {
-		return
-	}
-	c.delayed = true
-	if c.chat.Server != types.GroupServer && c.chat.Server != types.DefaultUserServer {
-		return
-	}
-	d := replyPacingDelay()
-	if d <= 0 {
-		// Termux con carga baja: ni presencia ni espera, respuesta inmediata.
-		return
-	}
-	presence(c.client, c.chat, types.ChatPresenceComposing)
-	time.Sleep(d)
-	presence(c.client, c.chat, types.ChatPresencePaused)
-}
-
-// replyPacingDelay quita el retraso humano en Termux: ahí la espera la pone el
-// planificador adaptativo y, con carga baja, la respuesta sale de inmediato.
-func replyPacingDelay() time.Duration {
-	if isTermux() {
-		return 0
-	}
-	return randomReplyDelay()
-}
-
 func (c *msgCtx) sendText(text string) {
 	if !repliableChat(c.chat) {
 		return
 	}
-	c.delayOnce()
 	if _, err := sendText(c.client, c.chat, clampText(text, 6000)); err != nil {
 		fmt.Printf("⚠️  No se pudo enviar respuesta a %s: %v\n", c.chat, err)
 	}
@@ -10344,7 +10219,6 @@ func (c *msgCtx) sendMention(text string, mentions []string) {
 	if !repliableChat(c.chat) {
 		return
 	}
-	c.delayOnce()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	msg := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
@@ -10410,11 +10284,6 @@ func presence(client *whatsmeow.Client, chat types.JID, state types.ChatPresence
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = client.SendChatPresence(ctx, chat, state, types.ChatPresenceMediaText)
-}
-
-func randomReplyDelay() time.Duration {
-	spread := int64(maxReplyDelay-minReplyDelay) + 1
-	return minReplyDelay + time.Duration(rand.Int64N(spread))
 }
 
 func (app *App) antilinkAction(c *msgCtx) {

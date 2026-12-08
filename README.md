@@ -139,6 +139,10 @@ gratuitos donde no se puede instalar nada.
 - Con `go run` no puede reemplazarse a sí mismo (el ejecutable es temporal); compila con
   `go build -o botgo .`. Si ya está en la última versión no hace nada.
 - `.version` (`.ver`) muestra la versión, la plataforma, la última comprobación y si hay una nueva.
+- En la consola (con `CONSOLE_ANIM` activo) la actualización tiene su propia animación: el título
+  muestra la versión nueva, una barra avanza con el porcentaje real de la descarga y el tiburón
+  nada mientras cambia la etapa (descarga, instalación, reinicio). Con la animación apagada se
+  imprime el porcentaje en una sola línea.
 
 #### `.rich`: mensajes especiales de WhatsApp
 
@@ -239,10 +243,9 @@ Notas de Termux:
 
 ## Comandos
 
-Cada respuesta muestra el indicador **“escribiendo…”** y espera un retraso aleatorio de **2 a 5
-segundos** antes de enviarse (el primer mensaje de cada respuesta; los avisos de progreso de
-`.update` salen sin esperar), para que el bot no conteste instantáneo como un robot de spam.
-Se ajusta en `minReplyDelay` / `maxReplyDelay`.
+Cada mensaje se atiende en su propia goroutine y la respuesta sale **de una**: sin retraso
+humano, sin cola, sin *cooldown* y sin límite de comandos en paralelo. Los avisos de progreso de
+`.update` también salen al instante.
 
 Prefijos válidos: `#` `/` `!` (los únicos que acepta el bot). El prefijo puede ir pegado
 o separado del comando: `#ping` y `# ping` funcionan igual.
@@ -366,8 +369,8 @@ Es la única ruta (API), sin scraping ni binarios externos.
 | `.apistatus` | Consumo diario de la API de YOSOYYO |
 
 Con `AI_API_KEY` funciona cualquier API compatible con OpenAI cambiando `AI_BASE_URL` y `AI_MODEL`.
-Sin clave, `.ai` cae en DeepSeek gratis. El límite por usuario y día es `AI_DAILY_LIMIT` y los
-modelos permitidos se limitan con `AI_MODELS`.
+Sin clave, `.ai` cae en DeepSeek gratis. No hay cupo diario: cada `.ai` suma un uso y nada más,
+y los modelos permitidos se limitan con `AI_MODELS`.
 
 ### Consultas y datos
 
@@ -471,13 +474,12 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 | `OWNER_NUMBER` | —           | Dueño del bot: restringe `.update` y cuenta como admin |
 | `LOG_LEVEL`    | `ERROR`     | `DEBUG`, `INFO`, `WARN` o `ERROR` |
 | `LOG_MESSAGES` | `on`        | Muestra en consola cada mensaje recibido (hora, remitente, chat, tipo y texto) y cada comando ejecutado; `off` lo silencia |
-| `CONSOLE_ANIM` | `on`        | Consola temática Gawr Gura: paleta cian y rosa, marco con ola y tiburón, un tiburón que surca la ola de espera, tarjetas de mensajes con decoraciones marinas y CPU/RAM del dispositivo, memoria del bot y gorutinas en tiempo real; se adapta al ancho de la terminal y `off` deja el log plano |
+| `CONSOLE_ANIM` | `on`        | Consola temática Gawr Gura: paleta cian y rosa, marco con ola y tiburón, un tiburón que surca la ola de espera, tarjetas de mensajes con decoraciones marinas y CPU/RAM del dispositivo, memoria del bot y gorutinas en tiempo real; al actualizar muestra una animación especial con la versión nueva, barra de progreso real y el tiburón nadando. Se adapta al ancho de la terminal y `off` deja el log plano |
 | `WARN_LIMIT`   | `3`         | Avisos antes de expulsar |
 | `AI_API_KEY`   | —           | Clave de la IA propia; sin ella `.ai` usa DeepSeek gratis |
 | `AI_BASE_URL`  | `https://api.z.ai/api/paas/v4` | Base OpenAI-compatible |
 | `AI_MODEL`     | `glm-4.5-air` | Modelo por defecto |
 | `AI_MODELS`    | `glm-4.5-air,glm-4.6` | Modelos permitidos (allowlist) |
-| `AI_DAILY_LIMIT` | `30`      | Usos de `.ai` por usuario y día |
 | `AUTO_UPDATE`  | `on`        | `off` desactiva la actualización automática desde las releases |
 | `UPDATE_INTERVAL` | `6`      | Horas entre comprobaciones de versión |
 | `CLEAN_INTERVAL` | `6`        | Horas entre limpiezas de archivos temporales |
@@ -491,9 +493,10 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 
 Pensado para crecer con más comandos:
 
-- **Termux: modo adaptativo por rendimiento.** Del **100 % al 50 %** el bot va al máximo: cada mensaje se atiende al instante en su propia goroutine, sin retraso humano, sin cola y sin límite de comandos en paralelo. Por debajo del 50 % aparece una espera proporcional y se reduce la concurrencia; con **10 % o menos** el rendimiento es el mínimo: **3 s de espera** y la concurrencia más baja (el tope de 3 s siempre manda: si se agota la espera, el mensaje sigue igual). La espera total nunca pasa de 3 s. El retraso humano de 2–5 s (`minReplyDelay`/`maxReplyDelay`) no se aplica en Termux.
+- **Respuesta inmediata, sin límites.** Cada mensaje se atiende en su propia goroutine: no hay
+  cola, ni workers, ni retraso humano, ni *cooldown*, ni tope de comandos o descargas en paralelo.
+  El bot contesta de una a cualquier mensaje, en Termux y fuera de él.
 - **Sin Internet:** la consola pasa sola a `📡 Sin Internet · reconectando` con una animación de señal, burbujas y el tiburón, sin cerrar el bot. Un vigilante revisa la conexión cada 8 s y reintenta; al volver la red se reconecta y sigue donde estaba. Si el corte ocurre al arrancar con sesión guardada, ya no se cierra con error. También se activa con los eventos de desconexión y de keepalive agotado.
-- Fuera de Termux: cola de mensajes + **8 workers** (`workerCount`), para que ninguna ráfaga cree goroutines sin control.
 - SQLite en **WAL** con `synchronous=NORMAL`, `busy_timeout` y 16 MB de caché: sin bloqueos y
   con muchas menos escrituras a disco.
 - Prefijos con lookup directo (array), parseo sin regex ni asignaciones extra.
