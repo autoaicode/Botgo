@@ -299,6 +299,11 @@ tikwm, y Facebook e Instagram por YOSOYYO. La plataforma se detecta por el enlac
 solo existe para YouTube: con un enlace de TikTok, Facebook o Instagram usa `.play2` para bajar el
 video.
 
+Antes del archivo, `.play` y `.play2` mandan una **tarjeta con la portada** (fondo, miniatura,
+formato `AUDIO · MP3` o `VIDEO · MP4 480p`, título, canal y duración) y reaccionan al mensaje con
+**⏳ mientras descargan** y con **🎧 / 🎬 al terminar** (o ❌ si algo falla). Si la portada no se
+puede bajar, cae a la imagen con el pie de siempre y, si tampoco, al texto.
+
 **Kwai no tiene API de descarga**, por eso `.kwai` lee la página del video y baja el MP4 del `contentUrl`
 del JSON-LD (acepta `kwai.com/@usuario/video/<id>`, `k.kwai.com/...` y enlaces cortos que redirijan
 ahí). Si el video es privado o de otra región, avisa.

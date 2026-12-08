@@ -98,7 +98,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.24.6"
+	botVersion = "1.24.7"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -1888,6 +1888,10 @@ type msgCtx struct {
 	args  string
 	reply func(string)
 
+	// mediaOK marca que una descarga ya entregó el archivo: así las reacciones
+	// (⏳ mientras baja y 🎧/🎬 o ❌ al final) saben cómo terminar.
+	mediaOK bool
+
 	// progressID es el ID del primer mensaje de un comando largo (#update,
 	// #stop): el resto del flujo lo edita en vez de mandar mensajes sueltos.
 	progressID types.MessageID
@@ -3415,6 +3419,23 @@ type dlInfo struct {
 func (c *msgCtx) cmdPlay()  { c.downloadMedia(false) }
 func (c *msgCtx) cmdVideo() { c.downloadMedia(true) }
 
+// react pone una reacción al mensaje del usuario (vacío la quita): ⏳ mientras
+// descarga y 🎧/🎬 o ❌ al terminar, para que se vea el progreso sin escribir.
+func (c *msgCtx) react(emoji string) {
+	if c.client == nil || c.info.ID == "" {
+		return
+	}
+	destino := c.sender
+	if destino.IsEmpty() {
+		destino = c.chat
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := c.client.SendMessage(ctx, c.chat, c.client.BuildReaction(c.chat, destino, c.info.ID, emoji)); err != nil {
+		fmt.Printf("⚠️  reacción %q: %v\n", emoji, err)
+	}
+}
+
 func (c *msgCtx) downloadMedia(video bool) {
 	arg := strings.TrimSpace(c.args)
 	height := 480
@@ -3438,6 +3459,20 @@ func (c *msgCtx) downloadMedia(video bool) {
 		c.reply("Uso: " + c.app.findCommand(cmdName).usage)
 		return
 	}
+
+	// ⏳ mientras baja el archivo y 🎧/🎬 o ❌ cuando termina.
+	c.react("⏳")
+	defer func() {
+		if !c.mediaOK {
+			c.react("❌")
+			return
+		}
+		if video {
+			c.react("🎬")
+		} else {
+			c.react("🎧")
+		}
+	}()
 
 	target, _, platform := resolveTarget(arg)
 	switch platform {
@@ -3561,6 +3596,7 @@ func (c *msgCtx) sendAudioFile(data []byte, info dlInfo) error {
 		PTT:           proto.Bool(false),
 	}}
 	_, err = c.client.SendMessage(ctx, c.chat, msg)
+	c.mediaOK = err == nil
 	return err
 }
 
@@ -3585,6 +3621,7 @@ func (c *msgCtx) sendVideoFile(data []byte, info dlInfo) error {
 		Caption:       proto.String(caption),
 	}}
 	_, err = c.client.SendMessage(ctx, c.chat, msg)
+	c.mediaOK = err == nil
 	return err
 }
 
@@ -3707,6 +3744,7 @@ func (c *msgCtx) sendMediaItem(it mediaItem) error {
 	}
 
 	_, err = c.client.SendMessage(ctx, c.chat, msg)
+	c.mediaOK = err == nil
 	return err
 }
 
@@ -3813,6 +3851,7 @@ func (c *msgCtx) sendMediaItems(items []mediaItem, caption string) error {
 			return err
 		}
 	}
+	c.mediaOK = true
 	return nil
 }
 
@@ -7713,19 +7752,248 @@ func guraYTDownload(link string, video bool, height int) (guraMedia, error) {
 	return out, nil
 }
 
-// youtubeNotice manda la portada del video con la información de la canción en
-// el pie (título, canal, duración y formato) en vez del simple
-// "Descargando de YouTube...". Si la portada no se puede subir, manda el texto.
+// ── Tarjeta de descarga: .play y .play2 mandan una tarjeta con la portada y la
+// información de la canción antes del archivo.
+
+const (
+	playCardW  = 1080
+	playCardH  = 620
+	playCardSS = 2
+)
+
+type playCardInfo struct {
+	title    string
+	channel  string
+	duration string
+	video    bool
+	height   int
+}
+
+// playCover escala y recorta la imagen para llenar w×h, como object-fit: cover.
+func playCover(src image.Image, w, h int) *image.RGBA {
+	out := image.NewRGBA(image.Rect(0, 0, w, h))
+	sb := src.Bounds()
+	if sb.Dx() <= 0 || sb.Dy() <= 0 {
+		return out
+	}
+	scale := math.Max(float64(w)/float64(sb.Dx()), float64(h)/float64(sb.Dy()))
+	nw, nh := float64(sb.Dx())*scale, float64(sb.Dy())*scale
+	x0, y0 := (float64(w)-nw)/2, (float64(h)-nh)/2
+	dst := image.Rect(int(math.Floor(x0)), int(math.Floor(y0)), int(math.Ceil(x0+nw)), int(math.Ceil(y0+nh)))
+	draw.CatmullRom.Scale(out, dst, src, sb, draw.Over, nil)
+	return out
+}
+
+// playRoundMask deja esquinas redondeadas en la imagen (con borde suave).
+func playRoundMask(img *image.RGBA, radius float64) {
+	b := img.Bounds()
+	cx, cy := float64(b.Dx())/2, float64(b.Dy())/2
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			qx := math.Abs(float64(x)+0.5-cx) - (cx - radius)
+			qy := math.Abs(float64(y)+0.5-cy) - (cy - radius)
+			sd := math.Hypot(math.Max(qx, 0), math.Max(qy, 0)) + math.Min(math.Max(qx, qy), 0) - radius
+			if sd <= -1 {
+				continue
+			}
+			a := 0.5 - sd
+			if a <= 0 {
+				img.SetRGBA(x, y, color.RGBA{})
+				continue
+			}
+			if a > 1 {
+				a = 1
+			}
+			c := img.RGBAAt(x, y)
+			c.R = uint8(float64(c.R) * a)
+			c.G = uint8(float64(c.G) * a)
+			c.B = uint8(float64(c.B) * a)
+			c.A = uint8(float64(c.A) * a)
+			img.SetRGBA(x, y, c)
+		}
+	}
+}
+
+// playWrap parte el texto en líneas que caben en maxW (hasta maxLines).
+func playWrap(cv *horaCanvas, s string, face font.Face, maxW float64, maxLines int) []string {
+	var out []string
+	cur := ""
+	for _, w := range strings.Fields(s) {
+		try := w
+		if cur != "" {
+			try = cur + " " + w
+		}
+		if cv.textWidth(try, face, 0) <= maxW {
+			cur = try
+			continue
+		}
+		if cur != "" {
+			out = append(out, cur)
+		}
+		cur = w
+	}
+	if cur != "" {
+		out = append(out, cur)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	// Si sobra texto, la última línea termina en puntos suspensivos y se recorta
+	// carácter a carácter para que nunca se salga de la tarjeta.
+	sobra := len(out) > maxLines
+	if sobra {
+		out = out[:maxLines]
+	}
+	last := []rune(out[len(out)-1])
+	if sobra || cv.textWidth(string(last), face, 0) > maxW {
+		for len(last) > 1 && cv.textWidth(string(last)+"…", face, 0) > maxW {
+			last = last[:len(last)-1]
+		}
+		out[len(out)-1] = strings.TrimSpace(string(last)) + "…"
+	}
+	return out
+}
+
+// playCardPNG dibuja la tarjeta: fondo con la portada, la portada recortada y a
+// la derecha el formato, el título, el canal, la duración y el aviso de descarga.
+func playCardPNG(info playCardInfo, cover image.Image) ([]byte, error) {
+	img := image.NewRGBA(image.Rect(0, 0, playCardW*playCardSS, playCardH*playCardSS))
+	cv := &horaCanvas{img: img, ss: playCardSS}
+
+	// Fondo: la portada oscurecida hacia el azul profundo de la tarjeta del reloj.
+	fondo := playCover(cover, playCardW*playCardSS, playCardH*playCardSS)
+	profundo := color.RGBA{R: 0x02, G: 0x08, B: 0x0d, A: 0xff}
+	b := fondo.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			p := fondo.RGBAAt(x, y)
+			img.SetRGBA(x, y, horaMix(color.RGBA{R: p.R, G: p.G, B: p.B, A: 0xff}, profundo, 0.76))
+		}
+	}
+
+	cian := horaColor(0x7f, 0xe9, 0xff, 1)
+	rosa := horaColor(0xff, 0x9e, 0xcb, 1)
+	tinta := horaColor(0xea, 0xfc, 0xff, 1)
+	tenue := horaColor(0xea, 0xfc, 0xff, 0.55)
+
+	cv.fillCircle(150, 560, 150, horaColor(0x7f, 0xe9, 0xff, 0.05))
+	cv.fillCircle(980, 120, 90, horaColor(0xff, 0x9e, 0xcb, 0.05))
+
+	// Panel.
+	cv.fillRound(40, 40, 1040, 580, 38, horaColor(0x7f, 0xe9, 0xff, 0.20))
+	cv.fillRound(42, 42, 1038, 578, 36, horaColor(0x03, 0x0f, 0x17, 0.88))
+
+	// Portada.
+	lado := 420
+	cv.fillRound(74, 94, float64(74+lado+12), float64(94+lado+12), 34, horaColor(0x7f, 0xe9, 0xff, 0.30))
+	thumb := playCover(cover, lado*playCardSS, lado*playCardSS)
+	playRoundMask(thumb, 30*playCardSS)
+	draw.Draw(img, image.Rect(80*playCardSS, 100*playCardSS, (80+lado)*playCardSS, (100+lado)*playCardSS), thumb, image.Point{}, draw.Over)
+
+	x0, ancho := 550.0, 440.0
+
+	// Etiqueta del formato.
+	etiqueta := "AUDIO · MP3"
+	if info.video {
+		h := info.height
+		if h <= 0 {
+			h = 480
+		}
+		etiqueta = fmt.Sprintf("VIDEO · MP4 %dp", h)
+	}
+	fTag, err := horaFace(15*cv.ss, true)
+	if err != nil {
+		return nil, err
+	}
+	fw := cv.textWidth(etiqueta, fTag, 2)
+	cv.fillRound(x0, 100, x0+fw+36, 146, 23, horaColor(0x7f, 0xe9, 0xff, 0.14))
+	cv.text(etiqueta, x0+18, 130, 2, 0, fTag, cian)
+	fTag.Close()
+
+	// Título en hasta tres líneas.
+	titulo := firstText(strings.TrimSpace(info.title), "YouTube")
+	fTitulo, err := horaFace(38*cv.ss, true)
+	if err != nil {
+		return nil, err
+	}
+	lineas := playWrap(cv, titulo, fTitulo, ancho, 3)
+	for i, ln := range lineas {
+		cv.text(ln, x0, 212+float64(i)*48, 0, 0, fTitulo, tinta)
+	}
+	fTitulo.Close()
+
+	base := 212 + float64(len(lineas)-1)*48 + 46
+	if info.channel != "" {
+		fCanal, err := horaFace(23*cv.ss, false)
+		if err != nil {
+			return nil, err
+		}
+		if lin := playWrap(cv, info.channel, fCanal, ancho, 1); len(lin) > 0 {
+			cv.text(lin[0], x0, base, 0, 0, fCanal, rosa)
+		}
+		fCanal.Close()
+	}
+
+	// Datos: duración y formato.
+	stats := func(x float64, label, value string) error {
+		fL, err := horaFace(14*cv.ss, true)
+		if err != nil {
+			return err
+		}
+		cv.text(label, x, 452, 3, 0, fL, tenue)
+		fL.Close()
+		fV, err := horaFace(26*cv.ss, true)
+		if err != nil {
+			return err
+		}
+		cv.text(value, x, 490, 0, 0, fV, tinta)
+		fV.Close()
+		return nil
+	}
+	if err := stats(x0, "DURACION", firstText(strings.TrimSpace(info.duration), "—")); err != nil {
+		return nil, err
+	}
+	formato := "MP3"
+	if info.video {
+		h := info.height
+		if h <= 0 {
+			h = 480
+		}
+		formato = fmt.Sprintf("MP4 %dp", h)
+	}
+	if err := stats(x0+230, "FORMATO", formato); err != nil {
+		return nil, err
+	}
+
+	// Pie.
+	fPie, err := horaFace(15*cv.ss, true)
+	if err != nil {
+		return nil, err
+	}
+	cv.text("DESCARGANDO AHORA...", x0, 546, 3, 0, fPie, cian)
+	fPie.Close()
+
+	card := image.NewRGBA(image.Rect(0, 0, playCardW, playCardH))
+	draw.CatmullRom.Scale(card, card.Bounds(), img, img.Bounds(), draw.Src, nil)
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, card); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// youtubeNotice manda la tarjeta con la portada y la información de la canción
+// (formato, título, canal y duración) antes del archivo. Si la portada o la
+// tarjeta fallan, manda la imagen con el pie de siempre y, si no, el texto.
 func (c *msgCtx) youtubeNotice(r ytResult, video bool, height int) {
 	// Si la búsqueda no dio título, lo sacamos con oEmbed.
 	if r.title == "" && r.id != "" {
-		if t, _ := youtubeMeta(r.id); t != "" {
+		t, a := youtubeMeta(r.id)
+		if t != "" {
 			r.title = t
 		}
-		if r.channel == "" {
-			if _, a := youtubeMeta(r.id); a != "" {
-				r.channel = a
-			}
+		if a != "" && r.channel == "" {
+			r.channel = a
 		}
 	}
 
@@ -7757,6 +8025,16 @@ func (c *msgCtx) youtubeNotice(r ytResult, video bool, height int) {
 		cover = "https://i.ytimg.com/vi/" + r.id + "/hqdefault.jpg"
 	}
 	if cover != "" {
+		if raw, err := fetchBytes(cover, 12<<20); err == nil {
+			if src, _, err := image.Decode(bytes.NewReader(raw)); err == nil {
+				info := playCardInfo{title: r.title, channel: r.channel, duration: r.duration, video: video, height: height}
+				if card, err := playCardPNG(info, src); err == nil {
+					if err := c.sendImagePNG(card, ""); err == nil {
+						return
+					}
+				}
+			}
+		}
 		if err := c.sendImageURL(cover, caption); err == nil {
 			return
 		}
