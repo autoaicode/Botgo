@@ -99,7 +99,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.24.4"
+	botVersion = "1.24.5"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -7612,6 +7612,15 @@ func qualityOf(item map[string]any) int {
 
 const ytCoverUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+// La API de Gura es el proveedor primario de .play y .play2: busca en YouTube,
+// convierte el audio a MP3 y sirve el video en MP4.
+const (
+	guraAPIBase   = "https://api-gura-test.onrender.com"
+	guraAPISearch = guraAPIBase + "/search/youtube?q="
+	guraAPIAudio  = guraAPIBase + "/download/ytmp3?url="
+	guraAPIVideo  = guraAPIBase + "/download/ytmp4?url="
+)
+
 // ytResult es un resultado de búsqueda de YouTube (del API de Gura o de oEmbed).
 type ytResult struct {
 	title    string
@@ -7653,7 +7662,7 @@ func guraYTSearch(q string) ([]ytResult, error) {
 	if q == "" {
 		return nil, errors.New("búsqueda vacía")
 	}
-	u := "https://api-gura-test.onrender.com/search/youtube?q=" + url.QueryEscape(q)
+	u := guraAPISearch + url.QueryEscape(q)
 	status, body, _, err := doRequest(http.MethodGet, u, map[string]string{
 		"User-Agent": ytCoverUA,
 		"Accept":     "application/json",
@@ -7690,6 +7699,105 @@ func guraYTSearch(q string) ([]ytResult, error) {
 			link:     strings.TrimSpace(it.Link),
 			id:       youtubeID(it.Link),
 		})
+	}
+	return out, nil
+}
+
+// ytDurationSeconds pasa "4:12" o "1:02:03" a segundos.
+func ytDurationSeconds(s string) float64 {
+	total := 0.0
+	for _, part := range strings.Split(strings.TrimSpace(s), ":") {
+		n, err := strconv.ParseFloat(strings.TrimSpace(part), 64)
+		if err != nil {
+			return 0
+		}
+		total = total*60 + n
+	}
+	return total
+}
+
+// guraMedia es lo que devuelve la API de Gura al pedir una descarga: un enlace
+// directo (caduca en unos 10 minutos), el título, el canal y la duración.
+type guraMedia struct {
+	title    string
+	channel  string
+	url      string
+	height   int
+	duration float64
+}
+
+// guraYTDownload pide a la API de Gura el MP3 (/download/ytmp3) o el MP4
+// (/download/ytmp4) de un enlace de YouTube. Para video elige, entre los
+// formatos que devuelve la API, el más alto que no pase de `height`; si ninguno
+// cabe, el más bajo.
+func guraYTDownload(link string, video bool, height int) (guraMedia, error) {
+	endpoint := guraAPIAudio
+	if video {
+		endpoint = guraAPIVideo
+	}
+	status, body, _, err := doRequest(http.MethodGet, endpoint+url.QueryEscape(link), map[string]string{
+		"User-Agent": ytCoverUA,
+		"Accept":     "application/json",
+	}, nil, 120*time.Second)
+	if err != nil {
+		return guraMedia{}, err
+	}
+	if status != http.StatusOK {
+		return guraMedia{}, fmt.Errorf("HTTP %d", status)
+	}
+	var data struct {
+		Status bool   `json:"status"`
+		Error  string `json:"error"`
+		Result struct {
+			Title    string `json:"title"`
+			Url      string `json:"url"`
+			Channel  string `json:"channel"`
+			Duration string `json:"duration"`
+			Quality  string `json:"quality"`
+			Formats  []struct {
+				Height int    `json:"height"`
+				Url    string `json:"url"`
+			} `json:"formats"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &data); err != nil {
+		return guraMedia{}, errors.New("la API de descarga devolvió una respuesta que no entiendo")
+	}
+	if !data.Status {
+		return guraMedia{}, errors.New(firstText(strings.TrimSpace(data.Error), "la API de descarga rechazó ese video"))
+	}
+	out := guraMedia{
+		title:    strings.TrimSpace(data.Result.Title),
+		channel:  strings.TrimSpace(data.Result.Channel),
+		url:      strings.TrimSpace(data.Result.Url),
+		duration: ytDurationSeconds(data.Result.Duration),
+	}
+	if video {
+		best := -1
+		for i, f := range data.Result.Formats {
+			if strings.TrimSpace(f.Url) == "" || f.Height <= 0 {
+				continue
+			}
+			if best < 0 {
+				best = i
+				continue
+			}
+			bh := data.Result.Formats[best].Height
+			fits, bestFits := height <= 0 || f.Height <= height, height <= 0 || bh <= height
+			switch {
+			case fits && !bestFits, fits && bestFits && f.Height > bh, !fits && !bestFits && f.Height < bh:
+				best = i
+			}
+		}
+		if best >= 0 {
+			out.url = strings.TrimSpace(data.Result.Formats[best].Url)
+			out.height = data.Result.Formats[best].Height
+		} else if q, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(data.Result.Quality), "p")); err == nil {
+			out.height = q
+		}
+	}
+	if out.url == "" {
+		return guraMedia{}, errors.New("la API de descarga no devolvió el archivo")
 	}
 	return out, nil
 }
@@ -7780,6 +7888,31 @@ func (c *msgCtx) youtubeAPI(video bool, height int, arg string) {
 		c.youtubeNotice(*ytRes, video, height)
 	} else {
 		c.youtubeNotice(ytResult{id: id}, video, height)
+	}
+
+	// Proveedor primario: la API de Gura. Si falla (video privado, API caída,
+	// archivo demasiado grande) se sigue con YOSOYYO y TubeAPI como respaldo.
+	if m, err := guraYTDownload(link, video, height); err == nil {
+		if data, err := fetchBytes(m.url, yosoMaxUpload); err == nil {
+			title := m.title
+			if title == "" && ytRes != nil {
+				title = ytRes.title
+			}
+			if title == "" {
+				title, _ = youtubeMeta(id)
+			}
+			info := dlInfo{title: title, duration: m.duration}
+			if video {
+				err = c.sendVideoFile(data, info)
+			} else {
+				err = c.sendAudioFile(data, info)
+			}
+			if err == nil {
+				return
+			}
+			c.fail(err)
+			return
+		}
 	}
 
 	if res, err := yosoJSON("/api/youtube/v2", map[string]string{"url": link, "format": format}, 180*time.Second); err == nil {

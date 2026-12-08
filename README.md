@@ -288,9 +288,13 @@ Solo se pueden convertir imágenes que el bot haya recibido desde que está ence
 | `.pinterest <enlace o texto>` | Pin o tablero como álbum; con texto busca (API de YOSOYYO, buscador de Pinterest y `r.jina.ai`) |
 
 `.play` y `.play2` (alias de `.video`) usan **solo APIs**, sin `yt-dlp` ni binarios externos.
-YouTube va por YOSOYYO/TubeAPI, TikTok por tikwm, y Facebook e Instagram por YOSOYYO. La plataforma
-se detecta por el enlace. El audio por API solo existe para YouTube: con un enlace de TikTok,
-Facebook o Instagram usa `.play2` para bajar el video.
+Para YouTube el proveedor primario es la **API de Gura**: si escribes texto busca con
+`/search/youtube` y baja el **primer resultado**; el audio sale de `/download/ytmp3` y el video de
+`/download/ytmp4` (que devuelve los formatos disponibles y el bot elige el más alto que no pase de
+la altura pedida). Si esa API falla, el bot sigue con YOSOYYO y, al final, TubeAPI. TikTok va por
+tikwm, y Facebook e Instagram por YOSOYYO. La plataforma se detecta por el enlace. El audio por API
+solo existe para YouTube: con un enlace de TikTok, Facebook o Instagram usa `.play2` para bajar el
+video.
 
 **Kwai no tiene API de descarga**, por eso `.kwai` lee la página del video y baja el MP4 del `contentUrl`
 del JSON-LD (acepta `kwai.com/@usuario/video/<id>`, `k.kwai.com/...` y enlaces cortos que redirijan
@@ -337,10 +341,11 @@ ni binarios externos.
 | `.tourl <url>` | Sube un archivo a servidores públicos y devuelve los enlaces |
 | `.ytmusic <búsqueda>` | Busca música en YouTube Music |
 
-`.play`, `.play2` (`.video`) y `.shorts` de YouTube funcionan **solo con APIs**: el bot pide los
-enlaces a `YOSOYYO /api/youtube/v2` y, si esa ruta falla, a **TubeAPI**. No hace falta instalar
-nada, ni en Termux ni en un hosting gratis. `.ytsearch` usa `/api/ytsearch` para buscar y devuelve
-títulos, canal, duración y enlace de cada video.
+`.play`, `.play2` (`.video`) y `.shorts` de YouTube funcionan **solo con APIs**: primero la API de
+Gura (`/search/youtube`, `/download/ytmp3` y `/download/ytmp4`) y, si esa ruta falla,
+`YOSOYYO /api/youtube/v2` y al final **TubeAPI**. No hace falta instalar nada, ni en Termux ni en un
+hosting gratis. `.ytsearch` usa `/api/ytsearch` para buscar y devuelve títulos, canal, duración y
+enlace de cada video.
 
 TikTok usa **tikwm.com**, que devuelve el MP4 sin marca de agua y también permite buscar por texto.
 Es la única ruta (API), sin scraping ni binarios externos.
