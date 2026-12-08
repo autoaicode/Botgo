@@ -86,6 +86,11 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"golang.org/x/image/draw"
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/gofont/gobold"
+	"golang.org/x/image/font/gofont/goregular"
+	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/math/fixed"
 	"golang.org/x/image/webp"
 	"golang.org/x/term"
 	"google.golang.org/protobuf/proto"
@@ -94,7 +99,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.24.3"
+	botVersion = "1.24.4"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -145,13 +150,6 @@ const (
 //go:embed assets/gura-menu.jpg
 var menuBanner []byte
 
-// horaHTML es la pantalla del reloj que manda .hora. Vive en html/hora.html
-// para poder editarla sin tocar Go; los marcadores ${tz}, ${locationName},
-// ${locationLabel}, ${hora} y ${fecha} se sustituyen al enviar.
-//
-//go:embed html/hora.html
-var horaHTML string
-
 var (
 	startTime = time.Now()
 
@@ -163,10 +161,6 @@ var (
 	logMessages = !strings.EqualFold(envOr("LOG_MESSAGES", "on"), "off")
 	prefixes    = parsePrefixes(envOr("PREFIX", defaultPrefixes))
 	warnMax     = envInt("WARN_LIMIT", 3)
-
-	// HORA_VERIFICATION=off manda .hora sin botMetadata.verificationMetadata,
-	// para comparar en el móvil qué variante dibuja la pantalla.
-	horaVerifOn = horaVerifEnabled(os.Getenv("HORA_VERIFICATION"))
 
 	aiKey        = strings.TrimSpace(os.Getenv("AI_API_KEY"))
 	aiBase       = strings.TrimRight(envOr("AI_BASE_URL", "https://api.z.ai/api/paas/v4"), "/")
@@ -2115,7 +2109,7 @@ func (app *App) initCommands() {
 
 	// Consultas y utilidades
 	add(&command{name: "hora", aliases: []string{"time", "reloj", "clock"}, usage: ".hora [país/ciudad]",
-		desc: "Reloj en vivo en HTML o la hora de otro lugar", cat: "Utilidades", run: (*msgCtx).cmdHora})
+		desc: "Tarjeta con la hora, la fecha y la zona (o la hora de otro lugar)", cat: "Utilidades", run: (*msgCtx).cmdHora})
 	add(&command{name: "wiki", aliases: []string{"wikipedia"}, usage: ".wiki <tema>",
 		desc: "Resumen de Wikipedia", cat: "Utilidades", run: (*msgCtx).cmdWiki})
 	add(&command{name: "traducir", aliases: []string{"tr"}, usage: ".traducir <idioma> <texto>",
@@ -5481,14 +5475,6 @@ func richUbicacion(c *msgCtx) *waE2E.Message {
 
 // ─────────────────────────── Comandos: hora ───────────────────────────
 
-// horaDemo describe el mensaje de .hora para reutilizar sendRichMsg (espera,
-// metadatos y texto de respaldo).
-var horaDemo = richDemo{
-	key:  "hora",
-	name: "Reloj en vivo",
-	desc: "pantalla HTML en vivo dentro del richResponse",
-}
-
 // horaTimezones traduce el país o la ciudad que escribe el usuario a una zona
 // IANA. Es el mismo mapa del bot de Baileys, con las ciudades más buscadas.
 var horaTimezones = map[string]string{
@@ -5582,22 +5568,8 @@ func horaPlaceParticle(p string) bool {
 	return false
 }
 
-const (
-	// horaProofSignature y horaProofChain1/2 son la prueba de firma que llevan
-	// los richResponse de bot. Son los mismos valores fijos del mensaje de
-	// referencia (MessageBuilderV4.7): el cliente no dibuja embedded_screens
-	// cuando botMetadata no lleva verificationMetadata.
-	horaProofSignature = "TklYRUwuTWVzc2FnZUJ1aWxkZXJWNC43LVZlcmlmaWNhdGlvblNpZ25hdHVyZS5NZXRhZGF0YY28GDo8OXSlgg=="
-	horaProofChain1    = "TklYRUwuTWVzc2FnZUJ1aWxkZXJWNC43LUNlcnRpZmljYXRlQ2hhaW4uTWV0YWRhdGE663ESCbLizCieg4wPebEFhVgH2dAgtZ8ajRuM4EY9p4BB4ay1X8InJh4KPu2GGhxlhPifhj3TFWzDND9OoPAx9ngvHgJ7qW+qq4UWIO3BxUoSc1UlkrSRYrDad3Oddz6dbHJqguhpE4JQ9nTyVT3lFWnuMg2oBEXG2mkdFR1fOnKG03454VeAGFLQfQMoAlq7AfmTFVXn45X8kMduwwCFuSE3sIF8uAMhP5Ng1Rn+mMmGZfne5RsyCa4wuHhv9p5KVKgnP8NXF6Sv6kAx5Dcer/qxZRaofRXTp7kSenmU+HU1w9KQfsEpHdbsfoRXKsscYm2KYl45U+FaFWbdaM1SXso3kE7SmMbNNCoJyX1ra8qoCXn940lJ3NjAb/7V6FjV7kHXXQycABxEtM7f3XaWzBMAnHMv43vTYv0g14snH90OpBPAJoOqA9Fhd+7636dOAT1pEQfCaghq/oSE2+/c0pbXK20WxtrzJnGRO6Kiy3R9KWMiPlbQu5Npoiu25PMFqujhoZiteQY3EoQnxLCHWZuV7ozseUrnfCbSGuzIvvd2iwx3z7k2Vlh5+vuiM9/j6/tstk5KG0AhP/G4aOAnbQfnowH1jpCC51Onnoz9eXDBwYOmA/QCiLgIL9PcJUoMPERaX0bp3Oy5q77VNVzFhIWFWVukfWn7uNmZgKFqfPzLAiy5nBEwfSrf23tmXxjbF0131XO1KbraDB0TVktoWMF45Y2U81rB4yD7WR+MFxMRaA3EF+jC6i/+giHnUHRhb3F4BF3derq03u1EmegX6dnt43U5dnSZmJb9pmQslhBaFlWJqRK82gqfdRtT5r4Q/wamUUgrIGjS"
-	horaProofChain2    = "TklYRUwuTWVzc2FnZUJ1aWxkZXJWNC43LUNlcnRpZmljYXRlQ2hhaW4uTWV0YWRhdGFOvdeboN7QHpWcPzdiI0ToTcoQmXrfuUIXi8v7akW/tOniN+d81uRd3SAcEEBKYyU3FCvolzcQCSd/P1+7jc8AwUqwp7OE0QpcJmqTO7EBLHQHx5B2gEZN0+ELrpuGdG3pQRVs7UB0bhTChnGR3asNYE6akIIrcMBKLaH0A+RjpJ0cOMh4Im9ZysfMWlFkng2Q0rmbBjxmxt/uY2hMDC6FAT6Agty8fSMQZAqU1KgbDpe/0kHA1p0U04N2t7xgi/zCsrPIHrq3YSKn1pYAmUeT+F/CK5Wz2SsEN7DicSMzHsK5XMJ0sWFp4ICrmSp+n5dhzrW/rt2ZB6sEyX4ll1z0dRuApMLNV4+j96Ir+0FzQ1QwNzMDHdQMSYXJulErBjjuK7j6BPG3lGd6yaGIZbfkZmL4ohq/thIIFP99JsUppkox0ENCmXkcwYfvTw8Ob+fv5VeTycFXUIufKV/Sc16Yf4bi5Hlr1U/zQRb/T86KHxUBBYuDW4F0PbrOZUGKaWKoWlHG2ZLTxLYomYbS/K7EyF6zjeLLioB/kQOtqD1K8R5u4tl7WnauJLV6jANHFWRflWdoBTETbgVE2Jew46vvQlk6VQKlava48yGAjZWvjkGCsZWUSu5azahZh9FbNbc/Z/cbY7++g2xxpTFywh698xyGsO4WSEIT9zWv3+esKut+/1BTu/hVZReQnU9NaJSeMpysUZmWmVM0FNQPPNrfYrj6p25MtyfjVT/AtCgEhNrin5q8unHgfDRUpi7WffTH3NFVVHcfOrc99/wHfAHUtAEFTdzjHSwJ+AODaXf/zbAnGXHqKgtcnesf+UhbPBK6HYX0T95EgGOUzwNPujmKUrcKNDFeCksP2QXSZiT1J03T/sGgIBABuuu6UoA1l8Id7qOtDl9umuZVsxFoXfVEzOR702oL3fwCCWJr8U9UJ6aUHa4o/lXP/zFoC4rV9DFvntb5HfPDL2taOmYocN1iI3l9rl4S+Pvoo8iFjRrwJAikIgZ+pbX137sfKdETrgw0QuW+khRtsj6Q90s3vmI/bxRNASxBKws92R/JCSZUenpRtSUrRoY9mvFlq7qsbAWkGA09lzFCVB/sK/kXJLBGgx+298TvhBYyOw=="
-
-	// horaBotJID es el JID de bot con el que sale el mensaje, igual que en la
-	// fork de Baileys que usa este formato.
-	horaBotJID = "867051314767696@bot"
-)
-
-// horaView es lo que necesita la pantalla: la zona para el JS ("auto" usa la
-// del dispositivo), la etiqueta que se muestra y el instante ya convertido.
+// horaView es lo que necesita la tarjeta: la zona ("auto" usa la del
+// dispositivo), la etiqueta que se muestra y el instante ya convertido.
 type horaView struct {
 	tz    string
 	label string
@@ -5606,7 +5578,7 @@ type horaView struct {
 }
 
 // horaSafeName deja solo letras, números, espacios y guiones: el nombre del
-// lugar se escribe dentro del HTML y del JSON del richResponse.
+// lugar se escribe dentro de la tarjeta.
 func horaSafeName(s string) string {
 	var b strings.Builder
 	for _, r := range s {
@@ -5674,142 +5646,330 @@ func horaFechaES(t time.Time) string {
 	return fmt.Sprintf("%s, %d de %s de %d", dias[int(t.Weekday())], t.Day(), meses[int(t.Month())-1], t.Year())
 }
 
-// horaPageHTML sustituye los marcadores de html/hora.html. La hora y la fecha
-// van también escritas, para que la pantalla se vea aun sin JavaScript.
-func horaPageHTML(v horaView) string {
-	return strings.NewReplacer(
-		"${tz}", v.tz,
-		"${locationName}", v.name,
-		"${locationLabel}", v.label,
-		"${hora}", v.at.Format("15:04:05"),
-		"${fecha}", horaFechaES(v.at),
-	).Replace(horaHTML)
-}
-
 // horaFallback es el mismo reloj en texto, para cuando el cliente no dibuja la
 // pantalla o WhatsApp rechaza el tipo.
 func horaFallback(v horaView) string {
-	return "🕐 *Reloj en vivo*\n\n" +
+	return "🕐 *Reloj*\n\n" +
 		"*" + v.name + "* · " + v.label + "\n" +
 		"*" + v.at.Format("15:04:05") + "*\n" +
 		horaFechaES(v.at) + "\n" +
 		"UTC" + v.at.Format("-07:00")
 }
 
-// horaVerifEnabled lee HORA_VERIFICATION. Sin valor (o con on/1/si/true/con) la
-// prueba de firma va; con off/0/no/false/sin/none se quita, para comparar en el
-// móvil qué variante dibuja la tarjeta. Un valor desconocido deja la firma.
-func horaVerifEnabled(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "0", "off", "no", "false", "sin", "sin_firma", "sin-firma", "none":
-		return false
+// ── Tarjeta del reloj: .hora manda una imagen PNG, que WhatsApp dibuja en
+// todos los clientes (los richResponse de bot con embedded_screens quedaban
+// como texto plano y con una burbuja rica vacía).
+
+const (
+	horaCardW  = 1200
+	horaCardH  = 760
+	horaCardSS = 2
+)
+
+var (
+	horaFontsOnce sync.Once
+	horaFontBold  *opentype.Font
+	horaFontReg   *opentype.Font
+	horaFontsErr  error
+)
+
+// horaFace devuelve la fuente Go (embebida en el binario) al tamaño pedido.
+func horaFace(size float64, bold bool) (font.Face, error) {
+	horaFontsOnce.Do(func() {
+		if horaFontBold, horaFontsErr = opentype.Parse(gobold.TTF); horaFontsErr != nil {
+			return
+		}
+		horaFontReg, horaFontsErr = opentype.Parse(goregular.TTF)
+	})
+	if horaFontsErr != nil {
+		return nil, horaFontsErr
 	}
-	return true
+	f := horaFontReg
+	if bold {
+		f = horaFontBold
+	}
+	return opentype.NewFace(f, &opentype.FaceOptions{Size: size, DPI: 72, Hinting: font.HintingFull})
 }
 
-// horaFirmaLabel escribe en el texto qué variante salió, para poder comparar.
-func horaFirmaLabel() string {
-	if horaVerifOn {
-		return "verificationMetadata: on"
+func horaColor(r, g, b uint8, a float64) color.RGBA {
+	if a < 0 {
+		a = 0
 	}
-	return "verificationMetadata: off"
+	if a > 1 {
+		a = 1
+	}
+	return color.RGBA{R: r, G: g, B: b, A: uint8(math.Round(a * 255))}
 }
 
-// horaResponseID es el id de respuesta del mensaje (botMetadata.botResponseID),
-// como el gawr-hora-<ms> de la versión Baileys.
-func horaResponseID() string {
-	return "gawr-hora-" + strconv.FormatInt(time.Now().UnixMilli(), 10)
+func horaMix(a, b color.RGBA, t float64) color.RGBA {
+	if t < 0 {
+		t = 0
+	}
+	if t > 1 {
+		t = 1
+	}
+	mix := func(x, y uint8) uint8 {
+		return uint8(math.Round(float64(x) + (float64(y)-float64(x))*t))
+	}
+	return color.RGBA{R: mix(a.R, b.R), G: mix(a.G, b.G), B: mix(a.B, b.B), A: mix(a.A, b.A)}
 }
 
-// horaMessage arma el mensaje: el richResponse de bot con embedded_screens, es
-// decir una pestaña FOAIDNixelButtonSheets con un GenAIaeacdsnwHtmlPrimitive
-// que dibuja html/hora.html. Es la versión Go del comando de Baileys.
-func horaMessage(v horaView) *waE2E.Message {
-	title := "🕐 Reloj en Vivo"
-	tab := map[string]any{
-		"id":         "tab_0",
-		"tab_header": title,
-		"sections": []any{map[string]any{
-			"__typename": "GenAIUnifiedResponseSection",
-			"view_model": map[string]any{
-				"__typename": "GenAISingleLayoutViewModel",
-				"primitive": map[string]any{
-					"__typename":      "GenAIaeacdsnwHtmlPrimitive",
-					"payload":         horaPageHTML(v),
-					"trusted_sources": []any{},
-				},
-			},
-		}},
-		"step_entries": []any{},
+func horaBlend(img *image.RGBA, x, y int, c color.RGBA) {
+	if !image.Pt(x, y).In(img.Rect) || c.A == 0 {
+		return
 	}
-	screen := map[string]any{
-		"title": title,
-		"content": []any{map[string]any{
-			"__typename": "FOAIDNixelButtonSheets",
-			"tabs":       []any{tab},
-		}},
+	if c.A == 255 {
+		img.SetRGBA(x, y, c)
+		return
 	}
-	sections := []any{richViewText("### " + title + "\n**" + v.name + "** · " + v.label + "\n\n" +
-		v.at.Format("15:04:05") + " · " + horaFechaES(v.at))}
-	texto := "> " + title + "\n\n**" + v.name + "** · " + v.label + "\n**" + v.at.Format("15:04:05") + "**\n" + horaFechaES(v.at) +
-		"\n\n_" + horaFirmaLabel() + "_"
-	inner := &waE2E.AIRichResponseMessage{
-		MessageType: waAICommonDeprecated.AIRichResponseMessageType_AI_RICH_RESPONSE_TYPE_STANDARD.Enum(),
-		Submessages: []*waAICommonDeprecated.AIRichResponseSubMessage{{
-			MessageType: waAICommonDeprecated.AIRichResponseSubMessageType_AI_RICH_RESPONSE_TEXT.Enum(),
-			MessageText: proto.String(texto),
-		}},
-		UnifiedResponse: richUnifiedScreens(sections, []any{screen}),
+	d := img.RGBAAt(x, y)
+	sa := float64(c.A) / 255
+	img.SetRGBA(x, y, color.RGBA{
+		R: uint8(float64(c.R)*sa + float64(d.R)*(1-sa)),
+		G: uint8(float64(c.G)*sa + float64(d.G)*(1-sa)),
+		B: uint8(float64(c.B)*sa + float64(d.B)*(1-sa)),
+		A: 255,
+	})
+}
+
+// horaCanvas dibuja con coordenadas de la tarjeta (1200×760); por dentro trabaja
+// al doble y horaCardPNG reduce con CatmullRom, que deja los bordes suaves.
+type horaCanvas struct {
+	img *image.RGBA
+	ss  float64
+}
+
+func (cv *horaCanvas) fillRound(x0, y0, x1, y1, r float64, c color.RGBA) {
+	x0, y0, x1, y1, r = x0*cv.ss, y0*cv.ss, x1*cv.ss, y1*cv.ss, r*cv.ss
+	if r > (x1-x0)/2 {
+		r = (x1 - x0) / 2
 	}
-	inner.ContextInfo = &waE2E.ContextInfo{
-		ForwardingScore: proto.Uint32(1),
-		IsForwarded:     proto.Bool(true),
-		ForwardedAiBotMessageInfo: &waAICommon.ForwardedAIBotMessageInfo{
-			BotName: proto.String(botName),
-			BotJID:  proto.String(horaBotJID),
-		},
-		ForwardOrigin: waE2E.ContextInfo_META_AI.Enum(),
+	if r > (y1-y0)/2 {
+		r = (y1 - y0) / 2
 	}
-	meta := &waAICommon.BotMetadata{
-		MessageDisclaimerText:       proto.String(""),
-		BotResponseID:               proto.String(horaResponseID()),
-		RichResponseSourcesMetadata: &waAICommon.BotSourcesMetadata{},
-	}
-	// verificationMetadata: sin esta prueba el cliente no dibuja las pantallas
-	// de embedded_screens y deja solo el texto. HORA_VERIFICATION=off la omite
-	// para comparar las dos variantes en el móvil.
-	if horaVerifOn {
-		meta.VerificationMetadata = &waAICommon.BotSignatureVerificationMetadata{
-			Proofs: []*waAICommon.BotSignatureVerificationUseCaseProof{{
-				Version:          proto.Int32(1),
-				UseCase:          waAICommon.BotSignatureVerificationUseCaseProof_WA_BOT_MSG.Enum(),
-				Signature:        []byte(horaProofSignature),
-				CertificateChain: [][]byte{[]byte(horaProofChain1), []byte(horaProofChain2)},
-			}},
+	for y := int(math.Floor(y0)); y < int(math.Ceil(y1)); y++ {
+		py := float64(y) + 0.5
+		if py < y0 || py > y1 {
+			continue
+		}
+		for x := int(math.Floor(x0)); x < int(math.Ceil(x1)); x++ {
+			px := float64(x) + 0.5
+			if px < x0 || px > x1 {
+				continue
+			}
+			dx := math.Max(math.Max(x0+r-px, px-(x1-r)), 0)
+			dy := math.Max(math.Max(y0+r-py, py-(y1-r)), 0)
+			if dx*dx+dy*dy <= r*r {
+				horaBlend(cv.img, x, y, c)
+			}
 		}
 	}
-	return &waE2E.Message{
-		MessageContextInfo: &waE2E.MessageContextInfo{
-			DeviceListMetadata:        &waE2E.DeviceListMetadata{},
-			DeviceListMetadataVersion: proto.Int32(2),
-			BotMetadata:               meta,
-		},
-		BotForwardedMessage: &waE2E.FutureProofMessage{
-			Message: &waE2E.Message{RichResponseMessage: inner},
-		},
+}
+
+func (cv *horaCanvas) fillCircle(cx, cy, r float64, c color.RGBA) {
+	cx, cy, r = cx*cv.ss, cy*cv.ss, r*cv.ss
+	for y := int(math.Floor(cy - r)); y < int(math.Ceil(cy+r)); y++ {
+		py := float64(y) + 0.5
+		for x := int(math.Floor(cx - r)); x < int(math.Ceil(cx+r)); x++ {
+			px := float64(x) + 0.5
+			dx, dy := px-cx, py-cy
+			if dx*dx+dy*dy <= r*r {
+				horaBlend(cv.img, x, y, c)
+			}
+		}
 	}
 }
 
-// cmdHora manda el reloj en vivo. Si WhatsApp rechaza el tipo, sendRichMsg usa
-// el mismo reloj en texto.
+// ring dibuja el anillo de segundos: empieza arriba y avanza en sentido horario
+// hasta la fracción indicada (0..1), con color mezclado de desde a hasta.
+func (cv *horaCanvas) ring(cx, cy, r, ancho, frac float64, desde, hasta color.RGBA) {
+	if frac <= 0 {
+		return
+	}
+	if frac > 1 {
+		frac = 1
+	}
+	cx, cy, r, ancho = cx*cv.ss, cy*cv.ss, r*cv.ss, ancho*cv.ss
+	ext := r + ancho/2 + 1
+	for y := int(math.Floor(cy - ext)); y < int(math.Ceil(cy+ext)); y++ {
+		py := float64(y) + 0.5
+		for x := int(math.Floor(cx - ext)); x < int(math.Ceil(cx+ext)); x++ {
+			px := float64(x) + 0.5
+			dx, dy := px-cx, py-cy
+			if math.Abs(math.Hypot(dx, dy)-r) > ancho/2 {
+				continue
+			}
+			t := math.Atan2(dx, -dy) / (2 * math.Pi)
+			if t < 0 {
+				t++
+			}
+			if t > frac {
+				continue
+			}
+			horaBlend(cv.img, x, y, horaMix(desde, hasta, t))
+		}
+	}
+}
+
+func (cv *horaCanvas) textWidth(s string, face font.Face, spacing float64) float64 {
+	total, n := 0.0, 0
+	for _, r := range s {
+		// MeasureString va en 26.6 (1/64 de píxel).
+		total += float64(font.MeasureString(face, string(r))) / 64
+		n++
+	}
+	if n > 1 {
+		total += spacing * cv.ss * float64(n-1)
+	}
+	return total / cv.ss
+}
+
+// text escribe con alineación 0 izquierda, 1 centro y 2 derecha; baseline va en
+// coordenadas de la tarjeta.
+func (cv *horaCanvas) text(s string, x, baseline, spacing float64, align int, face font.Face, c color.RGBA) {
+	w := cv.textWidth(s, face, spacing)
+	lx := x
+	switch align {
+	case 1:
+		lx = x - w/2
+	case 2:
+		lx = x - w
+	}
+	// NRGBA porque los colores de la tarjeta llevan alfa directo: RGBA es
+	// alfa-premultiplicado y con alfa parcial los canales salían cambiados.
+	tinta := color.NRGBA{R: c.R, G: c.G, B: c.B, A: c.A}
+	d := &font.Drawer{Dst: cv.img, Src: image.NewUniform(tinta), Face: face}
+	pen := lx * cv.ss
+	for _, r := range s {
+		rs := string(r)
+		d.Dot = fixed.P(int(math.Round(pen)), int(math.Round(baseline*cv.ss)))
+		d.DrawString(rs)
+		pen += float64(font.MeasureString(face, rs))/64 + spacing*cv.ss
+	}
+}
+
+func horaCardBackground(img *image.RGBA) {
+	b := img.Bounds()
+	arriba := color.RGBA{R: 0x07, G: 0x1a, B: 0x26, A: 0xff}
+	profundo := color.RGBA{R: 0x02, G: 0x08, B: 0x0d, A: 0xff}
+	brillo := color.RGBA{R: 0x14, G: 0x4d, B: 0x63, A: 0xff}
+	w, h := float64(b.Dx()), float64(b.Dy())
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		base := horaMix(arriba, profundo, float64(y-b.Min.Y)/h)
+		dy := (float64(y) - 0.02*h) / (0.85 * h)
+		for x := b.Min.X; x < b.Max.X; x++ {
+			dx := (float64(x) - 0.25*w) / (0.62 * w)
+			g := math.Exp(-(dx*dx + dy*dy) * 1.6)
+			img.SetRGBA(x, y, horaMix(base, brillo, 0.85*g))
+		}
+	}
+}
+
+// horaCardPNG dibuja el reloj, la fecha y la zona en una imagen lista para
+// enviar como foto con pie de foto.
+func horaCardPNG(v horaView) ([]byte, error) {
+	img := image.NewRGBA(image.Rect(0, 0, horaCardW*horaCardSS, horaCardH*horaCardSS))
+	cv := &horaCanvas{img: img, ss: horaCardSS}
+	horaCardBackground(img)
+
+	cian := horaColor(0x7f, 0xe9, 0xff, 1)
+	rosa := horaColor(0xff, 0x9e, 0xcb, 1)
+	tinta := horaColor(0xea, 0xfc, 0xff, 1)
+
+	// Burbujas suaves, como las de la plantilla HTML.
+	cv.fillCircle(140, 620, 130, horaColor(0x7f, 0xe9, 0xff, 0.05))
+	cv.fillCircle(1090, 190, 90, horaColor(0xff, 0x9e, 0xcb, 0.05))
+	cv.fillCircle(1010, 660, 60, horaColor(0x7f, 0xe9, 0xff, 0.04))
+
+	// Panel con borde cian.
+	cv.fillRound(60, 50, 1140, 710, 46, horaColor(0x7f, 0xe9, 0xff, 0.22))
+	cv.fillRound(62, 52, 1138, 708, 44, horaColor(0x06, 0x18, 0x23, 0.93))
+
+	fTitulo, err := horaFace(19*cv.ss, true)
+	if err != nil {
+		return nil, err
+	}
+	cv.text("GURA · RELOJ EN VIVO", 600, 128, 4, 1, fTitulo, horaColor(0xea, 0xfc, 0xff, 0.6))
+	fTitulo.Close()
+
+	// Anillo de segundos.
+	quieto := horaColor(0x7f, 0xe9, 0xff, 0.14)
+	cv.ring(600, 362, 168, 7, 1, quieto, quieto)
+	frac := (float64(v.at.Second()) + float64(v.at.Nanosecond())/1e9) / 60
+	cv.ring(600, 362, 168, 9, frac, cian, rosa)
+
+	fHora, err := horaFace(72*cv.ss, true)
+	if err != nil {
+		return nil, err
+	}
+	m := fHora.Metrics()
+	baseHora := 362 + (float64(m.Ascent)-float64(m.Descent))/(128*cv.ss)
+	cv.text(v.at.Format("15:04:05"), 600, baseHora, 0, 1, fHora, tinta)
+	fHora.Close()
+
+	// Lugar: si el nombre es largo se reduce el tamaño hasta que quepa.
+	tam := 30.0
+	fLugar, err := horaFace(tam*cv.ss, true)
+	if err != nil {
+		return nil, err
+	}
+	for cv.textWidth(v.name, fLugar, 0) > 760 && tam > 18 {
+		fLugar.Close()
+		tam -= 3
+		if fLugar, err = horaFace(tam*cv.ss, true); err != nil {
+			return nil, err
+		}
+	}
+	cv.text(v.name, 600, 588, 0, 1, fLugar, tinta)
+	fLugar.Close()
+
+	fFecha, err := horaFace(23*cv.ss, false)
+	if err != nil {
+		return nil, err
+	}
+	cv.text(horaFechaES(v.at), 600, 630, 0, 1, fFecha, horaColor(0xea, 0xfc, 0xff, 0.78))
+	fFecha.Close()
+
+	zona := "UTC" + v.at.Format("-07:00")
+	if v.label != "" && v.label != "Local" {
+		zona += " · " + v.label
+	}
+	fZona, err := horaFace(16*cv.ss, false)
+	if err != nil {
+		return nil, err
+	}
+	ancho := cv.textWidth(zona, fZona, 0)
+	cv.fillRound(600-ancho/2-16, 652, 600+ancho/2+16, 694, 21, horaColor(0x7f, 0xe9, 0xff, 0.10))
+	cv.text(zona, 600, 678, 0, 1, fZona, cian)
+	fZona.Close()
+
+	card := image.NewRGBA(image.Rect(0, 0, horaCardW, horaCardH))
+	draw.CatmullRom.Scale(card, card.Bounds(), img, img.Bounds(), draw.Src, nil)
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, card); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// cmdHora manda el reloj como imagen con pie de foto. Si dibujar o subir la
+// imagen falla, manda el mismo reloj en texto.
 func (c *msgCtx) cmdHora() {
 	v, ok := c.horaNow()
 	if !ok {
 		return
 	}
-	demo := horaDemo
-	demo.fallback = horaFallback(v)
-	c.sendRichMsg(&demo, horaMessage(v))
+	caption := "🕐 *" + v.name + "* · " + v.at.Format("15:04:05") + "\n" + horaFechaES(v.at)
+	card, err := horaCardPNG(v)
+	if err != nil {
+		fmt.Printf("⚠️  hora: %v\n", err)
+		c.reply(horaFallback(v))
+		return
+	}
+	if err := c.sendImageData(card, "image/png", caption); err != nil {
+		fmt.Printf("⚠️  hora: %v\n", err)
+		c.reply(horaFallback(v))
+	}
 }
 
 // ─────────────────────────── Comandos: device ───────────────────────────

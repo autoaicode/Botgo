@@ -170,36 +170,23 @@ cuenta o tu versión del cliente rechaza un tipo, `.rich` manda el mismo conteni
 vez de dejar el error; la encuesta, el evento, el contacto y la ubicación también tienen ese
 respaldo. En una cuenta Business los mensajes reales se envían igual.
 
-#### `.hora`: reloj en vivo dentro de un mensaje
+#### `.hora`: reloj en una imagen
 
-`#hora` manda un mensaje de bot con una **pantalla HTML en vivo**: el mismo `richResponse` de
-Meta AI, pero con `embedded_screens` (un `FOAIDNixelButtonSheets` con una pestaña y un
-`GenAIaeacdsnwHtmlPrimitive`) que dibuja el reloj, la fecha y la zona, con el anillo de
-segundos actualizándose cada segundo.
+`#hora` manda una **tarjeta PNG** que el bot dibuja al vuelo (1200×760, dibujada al doble y
+reducida para que los bordes queden suaves): el título, el anillo de segundos, la hora grande, el
+lugar, la fecha larga en español y la zona con el desfase UTC. Va como foto con un pie corto
+(`🕐 *Bogotá* · 15:04:05` y la fecha), así que se ve igual en Android, iPhone, Web y Desktop.
 
 - `#hora` usa la zona del dispositivo (`auto`).
 - `#hora japon`, `#hora cdmx`, `#hora buenos aires`… usan el mapa país/ciudad, con coincidencia
 exacta y parcial y sin distinguir mayúsculas; el nombre se muestra bien escrito (*Bogotá*,
 *Ciudad de México*, *Buenos Aires*), no solo con la primera letra en mayúscula.
-- El HTML vive en `html/hora.html` y se embebe en el binario: se puede editar sin tocar Go. Los
-marcadores `${tz}`, `${locationName}`, `${locationLabel}`, `${hora}` y `${fecha}` se
-sustituyen al enviar.
-- El mensaje va como `botForwardedMessage` con `botMetadata` (`botResponseID` y
-`verificationMetadata`): WhatsApp solo dibuja estos mensajes de bot cuando llevan esa prueba, y
-sin ella el cliente deja únicamente el texto del `submessage`. La prueba es la misma firma fija del
-mensaje de referencia (MessageBuilderV4.7), la que usan las librerías que funcionan en
-producción; el cliente la valida con el número firmante, así que puede quedar en `LOG_ONLY`.
-- La pantalla va autocontenida (`payload` en línea y `trusted_sources` vacío): no depende de que
-un dominio siga sirviendo el HTML.
-- Las pantallas de `embedded_screens` las dibuja WhatsApp Android; en Web y Desktop el mismo
-mensaje se ve como el texto del `submessage`. Si tu cliente no dibuja la pantalla o WhatsApp
-rechaza el tipo, el bot manda el mismo reloj en texto (hora, fecha y desfase UTC).
-
-**Comparar las dos variantes en el móvil.** La variable `HORA_VERIFICATION` elige si el mensaje
-lleva la prueba de firma: por defecto va (`on`), y con `off` (también `0`, `no`, `false`, `sin`)
-sale sin `verificationMetadata`. Así puedes mandar `#hora` en un arranque y en otro, y ver cuál
-dibuja la tarjeta. El texto del mensaje termina con `verificationMetadata: on` u `off`, para
-saber cuál salió sin abrir los metadatos.
+- La tarjeta usa las fuentes Go embebidas en el binario (`golang.org/x/image/font/gofont`), sin
+archivos externos ni cgo; el anillo marca los segundos del instante en que se generó.
+- Si dibujar o subir la imagen falla, el bot manda el mismo reloj en texto (hora, fecha y desfase
+UTC), para que el comando nunca quede sin respuesta.
+- La pantalla HTML con `embedded_screens` que se probó antes quedó fuera: WhatsApp la mostraba
+como texto plano más una burbuja rica vacía. Una imagen se dibuja en todos los clientes.
 
 Alias: `.time`, `.reloj`, `.clock`.
 
@@ -280,7 +267,7 @@ o separado del comando: `#ping` y `# ping` funcionan igual.
 | `.toimg` | Sticker WebP → imagen PNG (responde al sticker) |
 | `.qr <texto>` | Genera un código QR como imagen |
 | `.clima <ciudad>` | Clima actual vía Open-Meteo (sin API key) |
-| `.hora [país/ciudad]` | Reloj en vivo en una pantalla HTML dentro de un mensaje de bot; sin argumento usa tu zona y con país o ciudad (`.hora japon`) la de ese lugar |
+| `.hora [país/ciudad]` | Tarjeta con la hora, la fecha y la zona en una imagen; sin argumento usa tu zona y con país o ciudad (`.hora japon`) la de ese lugar |
 | `.encuesta pregunta \| op1 \| op2` | Crea una encuesta nativa de WhatsApp |
 | `.acortar <url>` | Acorta un enlace con is.gd |
 
@@ -479,7 +466,6 @@ Las notas y las respuestas automáticas son por chat (grupo o privado).
 | `OWNER_NUMBER` | —           | Dueño del bot: restringe `.update` y cuenta como admin |
 | `LOG_LEVEL`    | `ERROR`     | `DEBUG`, `INFO`, `WARN` o `ERROR` |
 | `LOG_MESSAGES` | `on`        | Muestra en consola cada mensaje recibido (hora, remitente, chat, tipo y texto) y cada comando ejecutado; `off` lo silencia |
-| `HORA_VERIFICATION` | `on`   | `off` manda `.hora` sin `botMetadata.verificationMetadata`, para comparar en el móvil qué variante dibuja la tarjeta |
 | `CONSOLE_ANIM` | `on`        | Consola temática Gawr Gura: paleta cian y rosa, marco con ola y tiburón, un tiburón que surca la ola de espera, tarjetas de mensajes con decoraciones marinas y CPU/RAM del dispositivo, memoria del bot y gorutinas en tiempo real; se adapta al ancho de la terminal y `off` deja el log plano |
 | `WARN_LIMIT`   | `3`         | Avisos antes de expulsar |
 | `AI_API_KEY`   | —           | Clave de la IA propia; sin ella `.ai` usa DeepSeek gratis |
