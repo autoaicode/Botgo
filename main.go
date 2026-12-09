@@ -98,7 +98,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.24.7"
+	botVersion = "1.24.8"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -807,6 +807,26 @@ type consoleHUD struct {
 	updStep    string
 	updPct     int
 	updStarted time.Time
+
+	// Descargas en curso: cada una con su barra, de 0 % a 100 %.
+	dls   []*hudDownload
+	dlSeq int
+}
+
+// hudDownload es una descarga con su barra de progreso. Al terminar se queda
+// unos segundos en ✅ 100 % (o ❌) y después se borra sola.
+type hudDownload struct {
+	id      int
+	label   string
+	total   int64
+	done    int64
+	pct     int
+	ok      bool
+	failed  bool
+	note    string
+	started time.Time
+	until   time.Time
+	shown   int
 }
 
 var hud = newConsoleHUD()
@@ -973,6 +993,19 @@ func (h *consoleHUD) draw() {
 		h.cur.until = now.Add(ttl)
 	}
 	h.samplePerfLocked(now)
+	// Descargas en curso: se borran solas unos segundos después de terminar.
+	live := h.dls[:0]
+	for _, d := range h.dls {
+		if !d.until.IsZero() && now.After(d.until) {
+			continue
+		}
+		live = append(live, d)
+	}
+	h.dls = live
+	dls := make([]hudDownload, len(live))
+	for i, d := range live {
+		dls[i] = *d
+	}
 	cur := h.cur
 	connected := h.connected
 	offline := h.offline
@@ -1158,6 +1191,9 @@ func (h *consoleHUD) draw() {
 		for _, ln := range hudWrap("🦈 aaa~ · escribe "+string(prefixes[0])+"menu en WhatsApp para ver todos los comandos 💙", width-2) {
 			b.WriteString("  " + clrPink + ln + clrReset + "\n")
 		}
+	}
+	if block := hudDownloadsBlock(dls, width, inner); block != "" {
+		b.WriteString(block)
 	}
 	b.WriteString("\033[J")
 	fmt.Print(b.String())
@@ -1505,6 +1541,199 @@ func (h *consoleHUD) updateDone() {
 	h.updating = false
 	h.updPct = -1
 	h.mu.Unlock()
+}
+
+// ── Descargas en la consola: una barra por descarga ──
+
+var (
+	hudPlainMu    sync.Mutex
+	hudPlainOwner int // descarga que edita su barra con \r sin animación
+)
+
+// dlStart registra una descarga y devuelve su número, para mover su barra.
+// Con la animación activa la barra se pinta dentro del marco; sin animación se
+// escribe en la consola con una línea que se edita en el sitio.
+func (h *consoleHUD) dlStart(label string) int {
+	if h == nil {
+		return 0
+	}
+	label = firstText(clampText(strings.TrimSpace(label), 70), "archivo")
+	d := &hudDownload{label: label, total: -1, started: time.Now(), shown: -1}
+	h.mu.Lock()
+	h.dlSeq++
+	d.id = h.dlSeq
+	h.dls = append(h.dls, d)
+	id := d.id
+	h.mu.Unlock()
+	if h.isActive() {
+		return id
+	}
+	hudPlainMu.Lock()
+	if hudPlainOwner != 0 {
+		// La barra anterior deja su última línea y la nueva usa la suya.
+		fmt.Print("\n")
+	}
+	hudPlainOwner = id
+	fmt.Printf("📥 Empezando descarga: %s\n", label)
+	hudPlainMu.Unlock()
+	return id
+}
+
+// dlAdd suma bytes descargados y mueve la barra de esa descarga en tiempo real.
+func (h *consoleHUD) dlAdd(id int, done, total int64) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	d := h.dlFindLocked(id)
+	if d == nil {
+		h.mu.Unlock()
+		return
+	}
+	if total > 0 {
+		d.total = total
+	}
+	d.done = done
+	if d.total > 0 {
+		d.pct = int(done * 100 / d.total)
+		if d.pct > 100 {
+			d.pct = 100
+		}
+	}
+	label, pct, full, total := d.label, d.pct, d.done, d.total
+	started, shown := d.started, d.shown
+	changed := pct/10 != shown/10
+	d.shown = pct
+	h.mu.Unlock()
+	if h.isActive() {
+		return
+	}
+	hudPlainMu.Lock()
+	defer hudPlainMu.Unlock()
+	line := hudPlainDownload(label, pct, full, total, started, false, "")
+	if hudPlainOwner == id {
+		fmt.Printf("\r   %s", line)
+		return
+	}
+	if changed {
+		fmt.Printf("   %s\n", line)
+	}
+}
+
+// dlEnd cierra la barra: 100 % si el archivo ya está, o ❌ si falló.
+func (h *consoleHUD) dlEnd(id int, ok bool, note string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	d := h.dlFindLocked(id)
+	if d == nil {
+		h.mu.Unlock()
+		return
+	}
+	if ok {
+		d.pct = 100
+		if d.total > 0 {
+			d.done = d.total
+		}
+	}
+	d.ok, d.failed = ok, !ok
+	d.note = note
+	d.until = time.Now().Add(4 * time.Second)
+	label, pct, full, total := d.label, d.pct, d.done, d.total
+	started := d.started
+	h.mu.Unlock()
+	if h.isActive() {
+		return
+	}
+	hudPlainMu.Lock()
+	defer hudPlainMu.Unlock()
+	line := hudPlainDownload(label, pct, full, total, started, ok, note)
+	if hudPlainOwner == id {
+		fmt.Printf("\r   %s\n", line)
+		hudPlainOwner = 0
+		return
+	}
+	fmt.Printf("   %s\n", line)
+}
+
+func (h *consoleHUD) dlFindLocked(id int) *hudDownload {
+	for _, d := range h.dls {
+		if d.id == id {
+			return d
+		}
+	}
+	return nil
+}
+
+// hudPlainDownload arma una línea de descarga para consolas sin animación.
+func hudPlainDownload(label string, pct int, done, total int64, started time.Time, ok bool, note string) string {
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	const ancho = 12
+	filled := int(math.Round(float64(pct) / 100 * ancho))
+	if filled > ancho {
+		filled = ancho
+	}
+	line := clampText(label, 40) + " · [" + strings.Repeat("█", filled) + strings.Repeat("░", ancho-filled) +
+		fmt.Sprintf("] %3d%%", pct)
+	if total > 0 {
+		line += " · " + hudBytes(uint64(done)) + "/" + hudBytes(uint64(total))
+	} else if done > 0 {
+		line += " · " + hudBytes(uint64(done))
+	}
+	if s := time.Since(started).Seconds(); s > 0.5 && done > 0 {
+		line += " · " + hudBytes(uint64(float64(done)/s)) + "/s"
+	}
+	switch {
+	case ok:
+		line += " ✅"
+	case note != "":
+		line += " ❌ " + clampText(note, 60)
+	}
+	return line
+}
+
+// hudDownloadsBlock pinta en el marco las descargas en curso con su barra.
+func hudDownloadsBlock(dls []hudDownload, width, inner int) string {
+	if len(dls) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n" + clrCyan + hudTop(fmt.Sprintf("📥 descargas en curso (%d)", len(dls)), width) + clrReset + "\n")
+	for _, d := range dls {
+		titulo := "📥 Empezando descarga · " + d.label
+		switch {
+		case d.failed:
+			titulo = "❌ " + d.label
+			if d.note != "" {
+				titulo += " · " + clampText(d.note, 50)
+			}
+		case d.ok:
+			titulo = "✅ " + d.label + " · 100 %"
+		}
+		for _, ln := range hudWrap(titulo, inner) {
+			b.WriteString("  " + clrCyan + "│" + clrReset + " " + ln + "\n")
+		}
+		line := fmt.Sprintf("[%s] %3d%%", hudBar(float64(d.pct), 12), d.pct)
+		if d.total > 0 {
+			line += " · " + hudBytes(uint64(d.done)) + "/" + hudBytes(uint64(d.total))
+		} else if d.done > 0 {
+			line += " · " + hudBytes(uint64(d.done))
+		}
+		if s := time.Since(d.started).Seconds(); s > 0.5 && d.done > 0 && !d.ok && !d.failed {
+			line += " · " + hudBytes(uint64(float64(d.done)/s)) + "/s"
+		}
+		for _, ln := range hudWrap(line, inner) {
+			b.WriteString("  " + clrCyan + "│" + clrReset + " " + ln + "\n")
+		}
+	}
+	b.WriteString(clrCyan + hudBottom(width) + clrReset + "\n")
+	return b.String()
 }
 
 // hudUpdateBar pinta la barra de la actualización con el tiburón nadando: si el
@@ -3560,7 +3789,7 @@ func (c *msgCtx) instagramAPIDownload(link string) {
 		if u == "" {
 			continue
 		}
-		data, err := fetchBytes(u, maxVideoSize)
+		data, err := downloadWithProgress("el video de Instagram", u, maxVideoSize)
 		if err != nil {
 			continue
 		}
@@ -3679,6 +3908,89 @@ func fetchBytes(u string, limit int64) ([]byte, error) {
 	if int64(len(data)) > limit {
 		return nil, errTooBig
 	}
+	return data, nil
+}
+
+// fetchBytesProgress es como fetchBytes, pero avisa del avance con los bytes ya
+// leídos y el total que anuncia el servidor (-1 si no lo dice).
+func fetchBytesProgress(u string, limit int64, onProgress func(done, total int64)) ([]byte, error) {
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", browserUA)
+	req.Header.Set("Accept-Language", "es-ES,es;q=0.9,en;q=0.8")
+	resp, err := mediaHTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var buf bytes.Buffer
+	if resp.ContentLength > 0 && resp.ContentLength <= limit {
+		buf.Grow(int(resp.ContentLength))
+	}
+	pw := &dlWriter{w: &buf, total: resp.ContentLength, last: -1, cb: onProgress}
+	if onProgress != nil {
+		onProgress(0, resp.ContentLength)
+	}
+	n, err := io.Copy(pw, io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if n > limit {
+		return nil, errTooBig
+	}
+	return buf.Bytes(), nil
+}
+
+// dlWriter cuenta los bytes y avisa del avance sin inundar la consola: llama al
+// callback cuando cambia el porcentaje (o cada 250 ms si no hay total).
+type dlWriter struct {
+	w     io.Writer
+	total int64
+	done  int64
+	last  int
+	at    time.Time
+	cb    func(done, total int64)
+}
+
+func (p *dlWriter) Write(b []byte) (int, error) {
+	n, err := p.w.Write(b)
+	p.done += int64(n)
+	if p.cb == nil {
+		return n, err
+	}
+	pct := -1
+	if p.total > 0 {
+		pct = int(p.done * 100 / p.total)
+		if pct > 100 {
+			pct = 100
+		}
+	}
+	if pct != p.last || time.Since(p.at) >= 250*time.Millisecond {
+		p.last = pct
+		p.at = time.Now()
+		p.cb(p.done, p.total)
+	}
+	return n, err
+}
+
+// downloadWithProgress baja un archivo y muestra en la consola una barra de esa
+// descarga: "empezando descarga", avance en tiempo real y 100 % al terminar,
+// justo antes de enviarlo al chat.
+func downloadWithProgress(label, u string, limit int64) ([]byte, error) {
+	id := hud.dlStart(label)
+	data, err := fetchBytesProgress(u, limit, func(done, total int64) {
+		hud.dlAdd(id, done, total)
+	})
+	if err != nil {
+		hud.dlEnd(id, false, err.Error())
+		return nil, err
+	}
+	hud.dlEnd(id, true, "")
 	return data, nil
 }
 
@@ -3905,7 +4217,7 @@ func (c *msgCtx) cmdKwai() {
 		return
 	}
 
-	data, err := fetchBytes(src, maxVideoSize)
+	data, err := downloadWithProgress("el video de Kwai", src, maxVideoSize)
 	if err != nil {
 		if errors.Is(err, errTooBig) {
 			c.reply("📦 El video supera el límite de *50 MB*.")
@@ -4024,7 +4336,7 @@ func pinterestItems(page string, singlePin bool) []mediaItem {
 			if best == "" {
 				best = vids[0]
 			}
-			if data, err := fetchBytes(best, maxVideoSize); err == nil {
+			if data, err := downloadWithProgress("el video de Pinterest", best, maxVideoSize); err == nil {
 				return []mediaItem{{data: data, video: true, mime: "video/mp4"}}
 			}
 		}
@@ -4039,7 +4351,7 @@ func pinterestItems(page string, singlePin bool) []mediaItem {
 		}
 		seen[hash] = true
 		u := fmt.Sprintf("https://i.pinimg.com/originals/%s/%s/%s/%s.%s", m[1], m[2], m[3], hash, m[5])
-		data, err := fetchBytes(u, maxAudioSize)
+		data, err := downloadWithProgress("una imagen de Pinterest", u, maxAudioSize)
 		if err != nil {
 			continue
 		}
@@ -4087,9 +4399,9 @@ func (c *msgCtx) pinterestSearch(q string) {
 
 	var items []mediaItem
 	for _, u := range urls {
-		data, err := fetchBytes(pinterestOrig(u), maxAudioSize)
+		data, err := downloadWithProgress("una imagen de Pinterest", pinterestOrig(u), maxAudioSize)
 		if err != nil {
-			if data, err = fetchBytes(u, maxAudioSize); err != nil {
+			if data, err = downloadWithProgress("una imagen de Pinterest", u, maxAudioSize); err != nil {
 				continue
 			}
 		}
@@ -6586,7 +6898,7 @@ func (c *msgCtx) sendImageURL(u, caption string) error {
 }
 
 func (c *msgCtx) sendVideoURL(u, caption string) error {
-	data, err := fetchBytes(u, 50<<20)
+	data, err := downloadWithProgress("el video de Facebook", u, 50<<20)
 	if err != nil {
 		return err
 	}
@@ -6692,7 +7004,7 @@ func tikwmMedia(item map[string]any) ([]mediaItem, string, error) {
 		if play == "" {
 			return nil, "", errors.New("no encontré el video en ese enlace de TikTok")
 		}
-		data, err := fetchBytes(play, 50<<20)
+		data, err := downloadWithProgress("el video de TikTok", play, 50<<20)
 		if err != nil {
 			return nil, "", err
 		}
@@ -6811,7 +7123,7 @@ func (c *msgCtx) cmdInstagram() {
 		if u == "" {
 			continue
 		}
-		data, err := fetchBytes(u, 50<<20)
+		data, err := downloadWithProgress("el video de Instagram", u, 50<<20)
 		if err != nil {
 			continue
 		}
@@ -7192,7 +7504,7 @@ func (c *msgCtx) cmdSpotifyDL() {
 		c.reply("❌ No pude descargar esa canción de Spotify.")
 		return
 	}
-	data, err := fetchBytes(dl, 60<<20)
+	data, err := downloadWithProgress("la canción de Spotify", dl, 60<<20)
 	if err != nil {
 		c.fail(err)
 		return
@@ -7278,7 +7590,7 @@ func (c *msgCtx) cmdMediafire() {
 		caption += "\n📏 " + m[1]
 	}
 
-	data, err := fetchBytes(dl, 50<<20)
+	data, err := downloadWithProgress("el archivo de MediaFire", dl, 50<<20)
 	if err != nil {
 		c.reply("❌ No pude descargar el archivo (¿pasa de 50 MB?). Enlace directo:\n" + dl)
 		return
@@ -8082,7 +8394,13 @@ func (c *msgCtx) youtubeAPI(video bool, height int, arg string) {
 	// Proveedor primario: la API de Gura. Si falla (video privado, API caída,
 	// archivo demasiado grande) se sigue con YOSOYYO y TubeAPI como respaldo.
 	if m, err := guraYTDownload(link, video, height); err == nil {
-		if data, err := fetchBytes(m.url, yosoMaxUpload); err == nil {
+		label := firstText(m.title, "el archivo de YouTube")
+		if video {
+			label = "🎬 " + label
+		} else {
+			label = "🎧 " + label
+		}
+		if data, err := downloadWithProgress(label, m.url, yosoMaxUpload); err == nil {
 			title := m.title
 			if title == "" && ytRes != nil {
 				title = ytRes.title
@@ -8115,7 +8433,7 @@ func (c *msgCtx) youtubeAPI(video bool, height int, arg string) {
 		c.fail(err)
 		return
 	}
-	data, err := fetchBytes(url, yosoMaxUpload)
+	data, err := downloadWithProgress(firstText(title, "el archivo de YouTube"), url, yosoMaxUpload)
 	if err != nil {
 		c.reply("❌ No pude descargar el archivo: " + err.Error())
 		return
@@ -8168,7 +8486,7 @@ func (c *msgCtx) sendYosoMedia(res any, video bool, height int) bool {
 		}, jtext(item["fileSize"])), 64); size > float64(yosoMaxUpload) {
 			continue
 		}
-		data, err := fetchBytes(jtext(item["download"]), yosoMaxUpload)
+		data, err := downloadWithProgress(title, jtext(item["download"]), yosoMaxUpload)
 		if err != nil {
 			continue
 		}

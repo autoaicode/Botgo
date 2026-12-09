@@ -304,6 +304,12 @@ formato `AUDIO · MP3` o `VIDEO · MP4 480p`, título, canal y duración) y reac
 **⏳ mientras descargan** y con **🎧 / 🎬 al terminar** (o ❌ si algo falla). Si la portada no se
 puede bajar, cae a la imagen con el pie de siempre y, si tampoco, al texto.
 
+Cada descarga tiene su **barra de progreso en la consola**: empieza con `📥 Empezando descarga:
+<nombre>`, avanza en tiempo real con los bytes reales (porcentaje, MB y velocidad) y termina en
+**100 % ✅** justo antes de enviar el archivo al chat. Con la animación activa la barra se pinta
+dentro del marco (`📥 descargas en curso`); si la consola está redirigida a un archivo, el bot
+edita una sola línea en el sitio. Dos descargas a la vez se ven como dos barras.
+
 **Kwai no tiene API de descarga**, por eso `.kwai` lee la página del video y baja el MP4 del `contentUrl`
 del JSON-LD (acepta `kwai.com/@usuario/video/<id>`, `k.kwai.com/...` y enlaces cortos que redirijan
 ahí). Si el video es privado o de otra región, avisa.
