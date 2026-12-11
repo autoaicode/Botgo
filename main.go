@@ -22,7 +22,8 @@
 //	GITHUB_TOKEN     token de solo lectura si el repositorio es privado
 //	CLEAN_INTERVAL   horas entre limpiezas de archivos temporales (por defecto 6)
 //	CLEAN_AFTER      horas antes de borrar una descarga temporal (por defecto 3)
-//	TOR              auto, on u off: manda el tráfico por la red onion (auto = sí en Termux)
+//	TOR              auto, on u off: manda descargas y consultas por la red onion (auto = sí en Termux)
+//	WEB_PORT         puerto local del panel web (por defecto 8099)
 package main
 
 import (
@@ -101,7 +102,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.26.0"
+	botVersion = "1.27.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -304,6 +305,10 @@ func main() {
 
 	client.AddEventHandler(app.onEvent)
 
+	// Panel web: se abre primero para que Tor pueda publicarlo como servicio
+	// onion en cuanto arranque.
+	startStatusServer()
+
 	// Red onion: en Termux todo sale por Tor (TOR=off lo evita). Si Tor no
 	// arranca, el bot sigue con la conexión normal para no quedarse apagado.
 	if torWanted() {
@@ -359,6 +364,7 @@ func main() {
 
 	stopping.Store(true)
 	client.Disconnect()
+	stopStatusServer()
 	stopTor()
 	logInfo("bot", "Bot detenido")
 	hud.shutdown()
@@ -1281,12 +1287,7 @@ func hudTorPanel(width, inner int) string {
 		case st.external:
 			detail += "Tor externo · "
 		}
-		detail += "⏱ " + formatUptime(time.Since(st.since))
-		if st.whatsapp {
-			detail += " · WhatsApp ✅"
-		} else {
-			detail += " · WhatsApp directo"
-		}
+		detail += "⏱ " + formatUptime(time.Since(st.since)) + " · WhatsApp directo"
 	case "failed":
 		title, color = "🧅 Tor · ❌ sin conexión", clrRed
 		detail = firstText(st.detail, "Tor no arrancó") + " · el bot sale directo"
@@ -2298,6 +2299,8 @@ func (app *App) initCommands() {
 		desc: "Actualiza el bot a la última versión", cat: "General", ownerOnly: true, run: (*msgCtx).cmdUpdate})
 	add(&command{name: "version", aliases: []string{"ver", "acerca", "about"}, usage: ".version",
 		desc: "Versión del bot y estado de las actualizaciones", cat: "General", run: (*msgCtx).cmdVersion})
+	add(&command{name: "onion", aliases: []string{"panel", "web"}, usage: ".onion",
+		desc: "Enlace de la página en vivo por la red Tor", cat: "General", ownerOnly: true, run: (*msgCtx).cmdOnion})
 	add(&command{name: "stop", aliases: []string{"apagar", "detener", "salir"}, usage: ".stop",
 		desc: "Apaga el bot y cierra Termux (pide confirmación y/n en la consola)", cat: "General", ownerOnly: true, run: (*msgCtx).cmdStop})
 	add(&command{name: "rich", aliases: []string{"ricos", "a2ui"}, usage: ".rich <1-13 | nombre>",
@@ -2751,6 +2754,22 @@ func (c *msgCtx) cmdVersion() {
 	if latest != "" && isNewerVersion(latest, botVersion) {
 		fmt.Fprintf(&sb, "\n⬆️ Escribe *%supdate* para actualizar ya.", string(prefixes[0]))
 	}
+	c.reply(sb.String())
+}
+
+// cmdOnion manda el enlace .onion del panel en vivo y su dirección local.
+func (c *msgCtx) cmdOnion() {
+	var sb strings.Builder
+	sb.WriteString("🧅 *Panel en vivo*\n\n")
+	if u := onionURL(); u != "" {
+		fmt.Fprintf(&sb, "🌐 URL onion:\n%s\n\n", u)
+		sb.WriteString("📱 Ábrela con el Tor Browser desde cualquier dispositivo.\n\n")
+	} else if !torWanted() {
+		sb.WriteString("Tor está apagado (TOR=off), así que no hay URL onion.\n\n")
+	} else {
+		sb.WriteString("El .onion todavía no está listo; si Tor arrancó con el bot, espera unos segundos.\n\n")
+	}
+	fmt.Fprintf(&sb, "🔌 En el propio teléfono: %s\n", webLocalURL())
 	c.reply(sb.String())
 }
 
@@ -12024,7 +12043,7 @@ var (
 	torReady atomic.Bool
 
 	// Estado que pinta el panel de Tor de la consola.
-	torState torStatus
+	torState = torStatus{state: "off"}
 )
 
 // torStatus es una foto del estado de Tor: si está apagado, arrancando, en
@@ -12240,6 +12259,7 @@ func startTorInner() error {
 	if torPortOpen() {
 		torMarkReady(0, true)
 		logInfo("tor", "Ya hay un Tor abierto en %s; lo reutilizo", torSocksHost)
+		logWarn("web", "Tor externo: el .onion solo se publica con el Tor que arranca el bot")
 		return nil
 	}
 	torMark("starting", "")
@@ -12260,9 +12280,13 @@ func startTorInner() error {
 		return fmt.Errorf("no pude abrir el registro de Tor: %v", err)
 	}
 
+	// Además del SOCKS5, Tor publica el panel web como servicio onion.
+	onionDir := filepath.Join(dir, "onion")
 	cmd := exec.Command("tor",
 		"--SocksPort", torSocksHost,
 		"--DataDirectory", dir,
+		"--HiddenServiceDir", onionDir,
+		"--HiddenServicePort", fmt.Sprintf("%d 127.0.0.1:%d", webOnionPort, webPort()),
 		"--Log", "notice stdout",
 	)
 	cmd.Stdout = logFile
@@ -12283,6 +12307,7 @@ func startTorInner() error {
 			torMu.Unlock()
 			torMarkReady(cmd.Process.Pid, false)
 			logInfo("tor", "Tor en línea · pid %d · %s", cmd.Process.Pid, torSocksURL)
+			go publishOnion(onionDir)
 			return nil
 		}
 		select {
@@ -12328,9 +12353,8 @@ func installTorPackage() error {
 // mensajes y medios) y las descargas. GitHub se queda directo, porque bajar el
 // binario de una actualización por la red onion tarda demasiado.
 func useTor(client *whatsmeow.Client) error {
-	if err := client.SetProxyAddress(torSocksURL); err != nil {
-		return fmt.Errorf("no pude configurar el proxy de WhatsApp: %v", err)
-	}
+	// WhatsApp se queda directo: la conexión con sus servidores va sin Tor.
+	// Solo las descargas y las consultas HTTP del bot salen por la red onion.
 	proxyURL, err := url.Parse(torSocksURL)
 	if err != nil {
 		return err
@@ -12354,9 +12378,9 @@ func useTor(client *whatsmeow.Client) error {
 	http.DefaultTransport = &torTransport{base: tr}
 	torReady.Store(true)
 	torMu.Lock()
-	torState.whatsapp = true
+	torState.whatsapp = false
 	torMu.Unlock()
-	logInfo("tor", "WhatsApp y descargas salen por %s · GitHub queda directo", torSocksURL)
+	logInfo("tor", "Descargas y consultas salen por %s · WhatsApp y GitHub quedan directos", torSocksURL)
 	return nil
 }
 
@@ -12371,6 +12395,420 @@ func stopTor() {
 		logInfo("tor", "Tor detenido (pid %d)", cmd.Process.Pid)
 	}
 	torMark("off", "")
+}
+
+// ─────────────────────── Panel web (página en vivo) ───────────────────────
+
+const (
+	// Puerto local del panel. Tor lo publica como servicio onion.
+	webDefaultPort = 8099
+	// Puerto interno que usa Tor para el servicio onion.
+	webOnionPort = 80
+)
+
+var (
+	webSrv    *http.Server
+	webURLMu  sync.Mutex
+	onionHost string
+)
+
+func webPort() int {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("WEB_PORT"))); err == nil && n > 0 && n < 65536 {
+		return n
+	}
+	return webDefaultPort
+}
+
+func webLocalURL() string { return fmt.Sprintf("http://127.0.0.1:%d", webPort()) }
+
+func onionURL() string {
+	webURLMu.Lock()
+	defer webURLMu.Unlock()
+	if onionHost == "" {
+		return ""
+	}
+	return "http://" + onionHost
+}
+
+func setOnionURL(host string) {
+	webURLMu.Lock()
+	onionHost = strings.TrimSpace(host)
+	webURLMu.Unlock()
+}
+
+// readOnionHost espera a que Tor escriba el hostname del servicio onion.
+func readOnionHost(dir string, wait time.Duration) string {
+	path := filepath.Join(dir, "hostname")
+	deadline := time.Now().Add(wait)
+	for {
+		if b, err := os.ReadFile(path); err == nil {
+			if host := strings.TrimSpace(string(b)); strings.HasSuffix(host, ".onion") {
+				return host
+			}
+		}
+		if time.Now().After(deadline) {
+			return ""
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// publishOnion lee la dirección que publicó Tor y la deja lista para el comando.
+func publishOnion(dir string) {
+	if host := readOnionHost(dir, 90*time.Second); host != "" {
+		setOnionURL(host)
+		logInfo("web", "Página onion en línea: http://%s", host)
+		return
+	}
+	logWarn("web", "Tor no publicó el .onion; el panel sigue solo en %s", webLocalURL())
+}
+
+// startStatusServer abre el panel web en localhost. Funciona con o sin Tor;
+// con Tor además queda publicado como servicio onion.
+func startStatusServer() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", handleStatusPage)
+	mux.HandleFunc("/api/state", handleStatusState)
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
+	})
+	srv := &http.Server{
+		Addr:              fmt.Sprintf("127.0.0.1:%d", webPort()),
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	webSrv = srv
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logErr("web", "No pude abrir el panel en %s: %v", webLocalURL(), err)
+		}
+	}()
+	logInfo("web", "Panel en vivo en %s", webLocalURL())
+}
+
+func stopStatusServer() {
+	if webSrv == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = webSrv.Shutdown(ctx)
+}
+
+// hudState es la foto de rendimiento y actividad que usa el panel web.
+type hudState struct {
+	connected, offline, updating bool
+	started                      time.Time
+	msgs, cmds, queued           int
+	cpu, mem, load               float64
+	memUsed, memTotal, heap      uint64
+	goroutines                   int
+	downloads                    []hudDownload
+}
+
+// state toma una foto de la consola (también sin animación) para la página web.
+func (h *consoleHUD) state() hudState {
+	if h == nil {
+		return hudState{}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.samplePerfLocked(time.Now())
+	st := hudState{
+		connected:  h.connected,
+		offline:    h.offline,
+		updating:   h.updating,
+		started:    h.start,
+		msgs:       h.msgs,
+		cmds:       h.cmds,
+		queued:     len(h.queue),
+		cpu:        h.cpuPct,
+		mem:        h.memPct,
+		load:       h.loadAvg,
+		memUsed:    h.memUsed,
+		memTotal:   h.memTotal,
+		heap:       h.heapBytes,
+		goroutines: h.goroutines,
+	}
+	st.downloads = make([]hudDownload, len(h.dls))
+	for i, d := range h.dls {
+		st.downloads[i] = *d
+	}
+	return st
+}
+
+type webLog struct {
+	At    string `json:"at"`
+	Level string `json:"level"`
+	Scope string `json:"scope"`
+	Msg   string `json:"msg"`
+}
+
+type webHit struct {
+	At     string `json:"at"`
+	Method string `json:"method"`
+	Host   string `json:"host"`
+	Path   string `json:"path"`
+	Status int    `json:"status"`
+	MS     int64  `json:"ms"`
+	Size   int64  `json:"size"`
+	Err    string `json:"err,omitempty"`
+}
+
+type webDownload struct {
+	Label  string `json:"label"`
+	Pct    int    `json:"pct"`
+	Done   int64  `json:"done"`
+	Total  int64  `json:"total"`
+	OK     bool   `json:"ok"`
+	Failed bool   `json:"failed"`
+}
+
+type webState struct {
+	Version    string        `json:"version"`
+	Uptime     int64         `json:"uptime"`
+	Started    string        `json:"started"`
+	WhatsApp   string        `json:"whatsapp"`
+	Messages   int           `json:"messages"`
+	Commands   int           `json:"commands"`
+	Queue      int           `json:"queue"`
+	CPU        float64       `json:"cpu"`
+	Mem        float64       `json:"mem"`
+	MemUsed    uint64        `json:"mem_used"`
+	MemTotal   uint64        `json:"mem_total"`
+	Heap       uint64        `json:"heap"`
+	Goroutines int           `json:"goroutines"`
+	Load       float64       `json:"load"`
+	Cores      int           `json:"cores"`
+	TorState   string        `json:"tor_state"`
+	TorDetail  string        `json:"tor_detail"`
+	Socks      string        `json:"socks"`
+	TorPID     int           `json:"tor_pid"`
+	TorUptime  int64         `json:"tor_uptime"`
+	Req        int           `json:"req"`
+	Fails      int           `json:"fails"`
+	Bytes      int64         `json:"bytes"`
+	Direct     int           `json:"direct"`
+	Hits       []webHit      `json:"hits"`
+	Logs       []webLog      `json:"logs"`
+	Downloads  []webDownload `json:"downloads"`
+	Onion      string        `json:"onion"`
+	Local      string        `json:"local"`
+}
+
+func buildWebState() webState {
+	st := hud.state()
+	ts := torSnapshot()
+	mv := onion.snapshot(8)
+
+	wa := "connecting"
+	switch {
+	case st.offline:
+		wa = "offline"
+	case st.connected:
+		wa = "online"
+	}
+
+	s := webState{
+		Version:    botVersion,
+		Uptime:     int64(time.Since(startTime).Seconds()),
+		Started:    startTime.Format("02/01/2006 15:04:05"),
+		WhatsApp:   wa,
+		Messages:   st.msgs,
+		Commands:   st.cmds,
+		Queue:      st.queued,
+		CPU:        st.cpu,
+		Mem:        st.mem,
+		MemUsed:    st.memUsed,
+		MemTotal:   st.memTotal,
+		Heap:       st.heap,
+		Goroutines: st.goroutines,
+		Load:       st.load,
+		Cores:      runtime.NumCPU(),
+		TorState:   ts.state,
+		TorDetail:  ts.detail,
+		Socks:      torSocksURL,
+		TorPID:     ts.pid,
+		Req:        mv.reqs,
+		Fails:      mv.fails,
+		Bytes:      mv.bytes,
+		Direct:     mv.direct,
+		Onion:      onionURL(),
+		Local:      webLocalURL(),
+	}
+	if ts.state == "ready" && !ts.since.IsZero() {
+		s.TorUptime = int64(time.Since(ts.since).Seconds())
+	}
+	for _, h := range mv.hits {
+		s.Hits = append(s.Hits, webHit{
+			At: h.at.Format("15:04:05"), Method: h.method, Host: h.host,
+			Path: clampText(h.path, 60), Status: h.status,
+			MS: h.took.Milliseconds(), Size: h.size, Err: h.err,
+		})
+	}
+	for _, e := range logs.recent(20) {
+		s.Logs = append(s.Logs, webLog{At: e.at.Format("15:04:05"), Level: e.level, Scope: e.scope, Msg: e.msg})
+	}
+	for _, d := range st.downloads {
+		s.Downloads = append(s.Downloads, webDownload{
+			Label: d.label, Pct: d.pct, Done: d.done, Total: d.total, OK: d.ok, Failed: d.failed,
+		})
+	}
+	return s
+}
+
+func handleStatusState(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(buildWebState())
+}
+
+// statusPageHTML es la página del panel. Se refresca sola con /api/state, así
+// que muestra el rendimiento y el registro del bot en tiempo real.
+const statusPageHTML = `<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GuraBot · panel en vivo</title>
+<style>
+:root{--bg:#08151f;--card:#0f2233;--line:#1b3a52;--cyan:#5ee7ff;--pink:#ff9ad5;--txt:#e6f7ff;--dim:#8fb3c9;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:radial-gradient(circle at 20% 0%,#10314a,var(--bg) 60%);color:var(--txt);font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;min-height:100vh}
+h1{font-size:18px;margin:0 0 4px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.sub{color:var(--dim);font-size:12px;margin-bottom:14px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+.chip{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:5px 11px;font-size:12px;color:var(--dim)}
+.chip b{color:var(--txt);font-weight:600}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}
+.card h2{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--cyan);margin:0 0 10px}
+.row{display:flex;justify-content:space-between;gap:10px;padding:3px 0;font-size:13px}
+.row span:first-child{color:var(--dim)}
+.bar{height:8px;border-radius:99px;background:#122c40;overflow:hidden;margin:8px 0 2px}
+.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--cyan),var(--pink));transition:width .4s}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:5px 4px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--dim);font-weight:500}
+td.n{text-align:right;color:var(--dim);white-space:nowrap}
+.log{display:flex;gap:8px;padding:2px 0;font-family:ui-monospace,Menlo,monospace;font-size:12px}
+.log time{color:var(--dim);flex:none}
+.log .msg{word-break:break-word}
+.lv{font-weight:700;flex:none}
+.INFO{color:var(--ok)}.WARN{color:var(--warn)}.ERROR{color:var(--bad)}.DEBUG{color:var(--dim)}
+.onion{font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all;color:var(--pink)}
+.empty{color:var(--dim);font-size:12px}
+.status-online,.status-ready{color:var(--ok)}
+.status-offline,.status-failed{color:var(--bad)}
+.status-connecting,.status-starting{color:var(--warn)}
+.status-off{color:var(--dim)}
+footer{color:var(--dim);font-size:11px;margin-top:14px;text-align:center}
+</style>
+</head>
+<body>
+<h1>🦈 GuraBot <span id="ver" class="onion"></span></h1>
+<div class="sub">Panel en vivo por la red Tor · se actualiza solo</div>
+<div class="chips">
+<div class="chip">WhatsApp <b id="wa">—</b></div>
+<div class="chip">🧅 Tor <b id="tor">—</b></div>
+<div class="chip">⏱ <b id="up">—</b></div>
+<div class="chip">🐟 <b id="msgs">—</b> mensajes</div>
+<div class="chip">🎣 <b id="cmds">—</b> comandos</div>
+</div>
+<div class="grid">
+<div class="card">
+<h2>Rendimiento</h2>
+<div class="row"><span>CPU</span><span id="cpu">—</span></div>
+<div class="bar"><i id="cpuBar" style="width:0%"></i></div>
+<div class="row"><span>RAM</span><span id="mem">—</span></div>
+<div class="bar"><i id="memBar" style="width:0%"></i></div>
+<div class="row"><span>Memoria del bot</span><span id="heap">—</span></div>
+<div class="row"><span>Gorutinas</span><span id="gor">—</span></div>
+<div class="row"><span>Núcleos</span><span id="cores">—</span></div>
+<div class="row"><span>Carga</span><span id="load">—</span></div>
+</div>
+<div class="card">
+<h2>Tor y tráfico onion</h2>
+<div class="row"><span>Estado</span><span id="torState">—</span></div>
+<div class="row"><span>Proxy</span><span id="socks">—</span></div>
+<div class="row"><span>Encendido</span><span id="torUp">—</span></div>
+<div class="row"><span>Consultas</span><span id="req">—</span></div>
+<div class="row"><span>Fallos</span><span id="fails">—</span></div>
+<div class="row"><span>Datos</span><span id="bytes">—</span></div>
+<div class="row"><span>Directas (GitHub)</span><span id="direct">—</span></div>
+</div>
+<div class="card">
+<h2>Página onion</h2>
+<div class="onion" id="onion">—</div>
+<div class="row" style="margin-top:10px"><span>Local</span><span id="local">—</span></div>
+<div class="row"><span>Iniciado</span><span id="started">—</span></div>
+</div>
+</div>
+<div class="grid" style="margin-top:12px">
+<div class="card">
+<h2>Últimas consultas por Tor</h2>
+<table><thead><tr><th>Hora</th><th>Destino</th><th style="text-align:right">Resp.</th><th style="text-align:right">Tiempo</th></tr></thead><tbody id="hits"></tbody></table>
+</div>
+<div class="card">
+<h2>Descargas</h2>
+<div id="dls" class="empty">No hay descargas en este momento.</div>
+</div>
+</div>
+<div class="card" style="margin-top:12px">
+<h2>Registro</h2>
+<div id="logs"></div>
+</div>
+<footer>🦈 aaa~ · GuraBot v<span id="ver2"></span></footer>
+<script>
+const q = function(id){return document.getElementById(id);};
+function esc(t){const d=document.createElement('div');d.textContent=t==null?'':String(t);return d.innerHTML;}
+function bytes(n){if(!n)return '0 B';const u=['B','KB','MB','GB'];let i=0,v=n;while(v>=1024&&i<3){v/=1024;i++;}return v.toFixed(i?1:0)+' '+u[i];}
+function dur(s){s=Math.max(0,Math.floor(s||0));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),r=s%60;return (h?h+'h ':'')+(m?m+'m ':'')+r+'s';}
+function bar(id,v){q(id).style.width=Math.max(0,Math.min(100,v||0))+'%';}
+function chip(id,txt,cls){const e=q(id);e.textContent=txt;e.className='chip '+(cls||'');}
+function render(s){
+q('ver').textContent='v'+s.version;q('ver2').textContent=s.version;
+const waTxt={online:'en línea',offline:'sin Internet',connecting:'conectando'}[s.whatsapp]||s.whatsapp;
+chip('wa',waTxt,'status-'+s.whatsapp);
+const torTxt={ready:'en línea',starting:'arrancando',failed:'error',off:'apagado'}[s.tor_state]||s.tor_state||'apagado';
+chip('tor',torTxt,'status-'+s.tor_state);
+q('up').textContent=dur(s.uptime);
+q('msgs').textContent=s.messages;q('cmds').textContent=s.commands;
+q('cpu').textContent=(s.cpu||0).toFixed(0)+'%';bar('cpuBar',s.cpu);
+q('mem').textContent=(s.mem||0).toFixed(0)+'%'+(s.mem_total?' ('+bytes(s.mem_used)+' / '+bytes(s.mem_total)+')':'');bar('memBar',s.mem);
+q('heap').textContent=bytes(s.heap);q('gor').textContent=s.goroutines;
+q('cores').textContent=s.cores;q('load').textContent=s.load?s.load.toFixed(2):'—';
+q('torState').textContent=s.tor_detail?torTxt+' · '+s.tor_detail:torTxt;
+q('socks').textContent=s.socks;
+q('torUp').textContent=s.tor_state==='ready'?dur(s.tor_uptime):'—';
+q('req').textContent=s.req;q('fails').textContent=s.fails;
+q('bytes').textContent=bytes(s.bytes);q('direct').textContent=s.direct;
+q('onion').textContent=s.onion||'sin dirección todavía';
+q('local').textContent=s.local;q('started').textContent=s.started;
+const hb=q('hits');
+if(!s.hits||!s.hits.length){hb.innerHTML='<tr><td colspan="4" class="empty">Todavía no hay consultas por Tor.</td></tr>';}
+else{hb.innerHTML=s.hits.slice().reverse().map(function(h){return '<tr><td>'+esc(h.at)+'</td><td>'+esc(h.method)+' '+esc(h.host)+esc(h.path)+'</td><td class="n">'+(h.err?'❌':esc(h.status))+'</td><td class="n">'+h.ms+' ms</td></tr>';}).join('');}
+const dl=q('dls');
+if(!s.downloads||!s.downloads.length){dl.className='empty';dl.textContent='No hay descargas en este momento.';}
+else{dl.className='';dl.innerHTML=s.downloads.map(function(d){return '<div class="row"><span>'+esc(d.label)+'</span><span>'+(d.failed?'❌':d.pct+'%')+'</span></div><div class="bar"><i style="width:'+Math.max(0,Math.min(100,d.pct||0))+'%"></i></div>';}).join('');}
+const lg=q('logs');
+if(!s.logs||!s.logs.length){lg.className='empty';lg.textContent='Sin eventos todavía.';}
+else{lg.className='';lg.innerHTML=s.logs.slice().reverse().map(function(e){return '<div class="log"><time>'+esc(e.at)+'</time><span class="lv '+esc(e.level)+'">'+esc(e.level)+'</span><span class="msg">'+esc(e.scope)+': '+esc(e.msg)+'</span></div>';}).join('');}
+}
+async function load(){try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw 0;render(await r.json());}catch(e){q('wa').textContent='sin datos';}}
+load();setInterval(load,1500);
+</script>
+</body>
+</html>`
+
+func handleStatusPage(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(w, statusPageHTML)
 }
 
 // inTermux dice si el bot corre dentro de Termux.
