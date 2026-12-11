@@ -102,7 +102,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.28.1"
+	botVersion = "1.29.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -2763,6 +2763,16 @@ func (c *msgCtx) cmdOnion() {
 	sb.WriteString("🧅 *Panel en vivo*\n\n")
 	if u := onionURL(); u != "" {
 		fmt.Fprintf(&sb, "🌐 URL onion:\n```%s```\n\n", u)
+		check := onionCheckText()
+		if check == "" {
+			check = checkOnionPage(u, 25*time.Second)
+			setOnionCheck(check)
+		}
+		if strings.HasPrefix(check, "la página responde 200") {
+			fmt.Fprintf(&sb, "✅ Prueba desde el bot: %s\n\n", check)
+		} else {
+			fmt.Fprintf(&sb, "⚠️ Prueba desde el bot: %s\n\n", check)
+		}
 		if pct, last := torBootstrap(onionLogPath()); pct < 100 {
 			fmt.Fprintf(&sb, "⚠️ Tor va por el %d%% de arranque. El .onion abre al llegar al 100%%.\n", pct)
 			if last != "" {
@@ -12433,9 +12443,10 @@ const (
 )
 
 var (
-	webSrv    *http.Server
-	webURLMu  sync.Mutex
-	onionHost string
+	webSrv     *http.Server
+	webURLMu   sync.Mutex
+	onionHost  string
+	onionCheck string
 )
 
 func webPort() int {
@@ -12542,6 +12553,48 @@ func torBootstrap(logPath string) (int, string) {
 	return pct, last
 }
 
+// setOnionCheck guarda el resultado de la última prueba de la página onion.
+func setOnionCheck(msg string) {
+	webURLMu.Lock()
+	onionCheck = msg
+	webURLMu.Unlock()
+}
+
+func onionCheckText() string {
+	webURLMu.Lock()
+	defer webURLMu.Unlock()
+	return onionCheck
+}
+
+// checkOnionPage abre la página onion a través del propio Tor del bot, igual
+// que un navegador, y cuenta si responde. Así el bot comprueba solo que el
+// .onion de verdad existe y sirve la página.
+func checkOnionPage(host string, wait time.Duration) string {
+	host = strings.TrimPrefix(strings.TrimSpace(host), "http://")
+	if host == "" {
+		return "todavía no hay dirección onion que probar"
+	}
+	proxyURL, err := url.Parse(torSocksURL)
+	if err != nil {
+		return "no pude leer el proxy de Tor: " + err.Error()
+	}
+	tr := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: wait}
+	start := time.Now()
+	resp, err := client.Get("http://" + host + "/healthz")
+	if err != nil {
+		return "la página no responde: " + clampText(err.Error(), 160)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 120))
+	ms := time.Since(start).Milliseconds()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Sprintf("la página responde %d en %d ms", resp.StatusCode, ms)
+	}
+	return fmt.Sprintf("la página responde 200 (%q) en %d ms", strings.TrimSpace(string(body)), ms)
+}
+
 // publishOnion lee la dirección que publicó Tor y la deja lista para el comando.
 // El archivo hostname aparece al arrancar, pero el .onion solo abre cuando Tor
 // termina de arrancar, así que se avisa "en línea" al llegar al 100%.
@@ -12558,6 +12611,13 @@ func publishOnion(dir string) {
 		pct, last := torBootstrap(logPath)
 		if pct >= 100 {
 			logInfo("web", "Página onion en línea: http://%s", host)
+			msg := checkOnionPage(host, 90*time.Second)
+			setOnionCheck(msg)
+			if strings.HasPrefix(msg, "la página responde 200") {
+				logInfo("web", "Prueba de la página onion: %s", msg)
+			} else {
+				logWarn("web", "Prueba de la página onion: %s", msg)
+			}
 			return
 		}
 		if time.Now().After(deadline) {
