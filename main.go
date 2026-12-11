@@ -102,7 +102,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.27.1"
+	botVersion = "1.28.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -2763,12 +2763,24 @@ func (c *msgCtx) cmdOnion() {
 	sb.WriteString("🧅 *Panel en vivo*\n\n")
 	if u := onionURL(); u != "" {
 		fmt.Fprintf(&sb, "🌐 URL onion:\n```%s```\n\n", u)
+		if pct, last := torBootstrap(onionLogPath()); pct < 100 {
+			fmt.Fprintf(&sb, "⚠️ Tor va por el %d%% de arranque. El .onion abre al llegar al 100%%.\n", pct)
+			if last != "" {
+				fmt.Fprintf(&sb, "Último aviso de Tor: %s\n", clampText(last, 200))
+			}
+			sb.WriteString("\n")
+		}
 		sb.WriteString("📱 Solo abre con *Tor Browser* (o Orbot en Android). Chrome, Safari, Edge y el navegador normal del teléfono no abren direcciones .onion: dicen que la URL no es válida.\n\n")
 		sb.WriteString("📋 Copia la dirección completa y pégala en la barra de Tor Browser. No la escribas a mano.\n\n")
 	} else if !torWanted() {
 		sb.WriteString("Tor está apagado (TOR=off), así que no hay URL onion.\n\n")
 	} else {
-		sb.WriteString("El .onion todavía no está listo; si Tor arrancó con el bot, espera unos segundos.\n\n")
+		pct, last := torBootstrap(onionLogPath())
+		fmt.Fprintf(&sb, "El .onion todavía no está listo (Tor va por el %d%%).\n", pct)
+		if last != "" {
+			fmt.Fprintf(&sb, "Último aviso de Tor: %s\n", clampText(last, 200))
+		}
+		sb.WriteString("\n")
 	}
 	fmt.Fprintf(&sb, "🔌 En el propio teléfono: %s\n", webLocalURL())
 	c.reply(sb.String())
@@ -12454,14 +12466,64 @@ func readOnionHost(dir string, wait time.Duration) string {
 	}
 }
 
+// onionLogPath es el registro que escribe el Tor del bot.
+func onionLogPath() string {
+	return filepath.Join(filepath.Dir(dbPath), "tor", "tor.log")
+}
+
+var torBootstrapRe = regexp.MustCompile(`Bootstrapped (\d+)%`)
+
+// torBootstrap lee el registro de Tor y devuelve el último porcentaje de
+// arranque y el último aviso o error. Un .onion con menos del 100% no abre.
+func torBootstrap(logPath string) (int, string) {
+	b, err := os.ReadFile(logPath)
+	if err != nil {
+		return 0, ""
+	}
+	lineas := strings.Split(string(b), "\n")
+	pct, last := 0, ""
+	for i := len(lineas) - 1; i >= 0 && i >= len(lineas)-400; i-- {
+		l := strings.TrimSpace(lineas[i])
+		if l == "" {
+			continue
+		}
+		if last == "" && (strings.Contains(l, "[warn]") || strings.Contains(l, "[err]")) {
+			last = l
+		}
+		if m := torBootstrapRe.FindStringSubmatch(l); m != nil {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > pct {
+				pct = n
+			}
+		}
+	}
+	return pct, last
+}
+
 // publishOnion lee la dirección que publicó Tor y la deja lista para el comando.
+// El archivo hostname aparece al arrancar, pero el .onion solo abre cuando Tor
+// termina de arrancar, así que se avisa "en línea" al llegar al 100%.
 func publishOnion(dir string) {
-	if host := readOnionHost(dir, 90*time.Second); host != "" {
-		setOnionURL(host)
-		logInfo("web", "Página onion en línea: http://%s", host)
+	host := readOnionHost(dir, 90*time.Second)
+	if host == "" {
+		logWarn("web", "Tor no publicó el .onion; el panel sigue solo en %s", webLocalURL())
 		return
 	}
-	logWarn("web", "Tor no publicó el .onion; el panel sigue solo en %s", webLocalURL())
+	setOnionURL(host)
+	logPath := onionLogPath()
+	deadline := time.Now().Add(3 * time.Minute)
+	for {
+		pct, last := torBootstrap(logPath)
+		if pct >= 100 {
+			logInfo("web", "Página onion en línea: http://%s", host)
+			return
+		}
+		if time.Now().After(deadline) {
+			logWarn("web", "El .onion http://%s todavía no abre: Tor va por el %d%% · %s · revisa %s",
+				host, pct, clampText(last, 160), logPath)
+			return
+		}
+		time.Sleep(2 * time.Second)
+	}
 }
 
 // startStatusServer abre el panel web en localhost. Funciona con o sin Tor;
