@@ -102,7 +102,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.27.0"
+	botVersion = "1.27.1"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -2762,8 +2762,9 @@ func (c *msgCtx) cmdOnion() {
 	var sb strings.Builder
 	sb.WriteString("🧅 *Panel en vivo*\n\n")
 	if u := onionURL(); u != "" {
-		fmt.Fprintf(&sb, "🌐 URL onion:\n%s\n\n", u)
-		sb.WriteString("📱 Ábrela con el Tor Browser desde cualquier dispositivo.\n\n")
+		fmt.Fprintf(&sb, "🌐 URL onion:\n```%s```\n\n", u)
+		sb.WriteString("📱 Solo abre con *Tor Browser* (o Orbot en Android). Chrome, Safari, Edge y el navegador normal del teléfono no abren direcciones .onion: dicen que la URL no es válida.\n\n")
+		sb.WriteString("📋 Copia la dirección completa y pégala en la barra de Tor Browser. No la escribas a mano.\n\n")
 	} else if !torWanted() {
 		sb.WriteString("Tor está apagado (TOR=off), así que no hay URL onion.\n\n")
 	} else {
