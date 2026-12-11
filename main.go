@@ -102,7 +102,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.29.0"
+	botVersion = "1.30.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -2763,16 +2763,20 @@ func (c *msgCtx) cmdOnion() {
 	sb.WriteString("🧅 *Panel en vivo*\n\n")
 	if u := onionURL(); u != "" {
 		fmt.Fprintf(&sb, "🌐 URL onion:\n```%s```\n\n", u)
-		check := onionCheckText()
-		if check == "" {
+		check := onionCheckState()
+		if check.Msg == "" {
 			check = checkOnionPage(u, 25*time.Second)
 			setOnionCheck(check)
 		}
-		if strings.HasPrefix(check, "la página responde 200") {
-			fmt.Fprintf(&sb, "✅ Prueba desde el bot: %s\n\n", check)
+		if check.OK {
+			fmt.Fprintf(&sb, "✅ Prueba desde el bot: %s\n", check.Msg)
 		} else {
-			fmt.Fprintf(&sb, "⚠️ Prueba desde el bot: %s\n\n", check)
+			fmt.Fprintf(&sb, "⚠️ Prueba desde el bot: %s\n", check.Msg)
 		}
+		if !check.At.IsZero() {
+			fmt.Fprintf(&sb, "🕒 Última prueba: hace %s (el panel la repite cada minuto)\n", time.Since(check.At).Round(time.Second))
+		}
+		sb.WriteString("\n")
 		if pct, last := torBootstrap(onionLogPath()); pct < 100 {
 			fmt.Fprintf(&sb, "⚠️ Tor va por el %d%% de arranque. El .onion abre al llegar al 100%%.\n", pct)
 			if last != "" {
@@ -12442,11 +12446,15 @@ const (
 	webOnionPort = 80
 )
 
+// onionCheckEvery es el tiempo entre pruebas automáticas de la página onion.
+const onionCheckEvery = time.Minute
+
 var (
-	webSrv     *http.Server
-	webURLMu   sync.Mutex
-	onionHost  string
-	onionCheck string
+	webSrv         *http.Server
+	webURLMu       sync.Mutex
+	onionHost      string
+	onionCheck     onionCheckResult
+	onionWatchOnce sync.Once
 )
 
 func webPort() int {
@@ -12553,30 +12561,41 @@ func torBootstrap(logPath string) (int, string) {
 	return pct, last
 }
 
+// onionCheckResult es lo que dio la última prueba de la página onion.
+type onionCheckResult struct {
+	OK  bool
+	MS  int64
+	Msg string
+	At  time.Time
+}
+
 // setOnionCheck guarda el resultado de la última prueba de la página onion.
-func setOnionCheck(msg string) {
+func setOnionCheck(res onionCheckResult) {
 	webURLMu.Lock()
-	onionCheck = msg
+	onionCheck = res
 	webURLMu.Unlock()
 }
 
-func onionCheckText() string {
+func onionCheckState() onionCheckResult {
 	webURLMu.Lock()
 	defer webURLMu.Unlock()
 	return onionCheck
 }
 
 // checkOnionPage abre la página onion a través del propio Tor del bot, igual
-// que un navegador, y cuenta si responde. Así el bot comprueba solo que el
-// .onion de verdad existe y sirve la página.
-func checkOnionPage(host string, wait time.Duration) string {
+// que un navegador, y cuenta si responde y cuánto tarda. Así el bot comprueba
+// solo que el .onion de verdad existe y sirve la página.
+func checkOnionPage(host string, wait time.Duration) onionCheckResult {
+	res := onionCheckResult{At: time.Now()}
 	host = strings.TrimPrefix(strings.TrimSpace(host), "http://")
 	if host == "" {
-		return "todavía no hay dirección onion que probar"
+		res.Msg = "todavía no hay dirección onion que probar"
+		return res
 	}
 	proxyURL, err := url.Parse(torSocksURL)
 	if err != nil {
-		return "no pude leer el proxy de Tor: " + err.Error()
+		res.Msg = "no pude leer el proxy de Tor: " + err.Error()
+		return res
 	}
 	tr := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
 	defer tr.CloseIdleConnections()
@@ -12584,15 +12603,52 @@ func checkOnionPage(host string, wait time.Duration) string {
 	start := time.Now()
 	resp, err := client.Get("http://" + host + "/healthz")
 	if err != nil {
-		return "la página no responde: " + clampText(err.Error(), 160)
+		res.MS = time.Since(start).Milliseconds()
+		res.Msg = "la página no responde: " + clampText(err.Error(), 200)
+		return res
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 120))
-	ms := time.Since(start).Milliseconds()
+	res.MS = time.Since(start).Milliseconds()
+	res.At = time.Now()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Sprintf("la página responde %d en %d ms", resp.StatusCode, ms)
+		res.Msg = fmt.Sprintf("la página responde %d en %d ms: %s", resp.StatusCode, res.MS, clampText(strings.TrimSpace(string(body)), 120))
+		return res
 	}
-	return fmt.Sprintf("la página responde 200 (%q) en %d ms", strings.TrimSpace(string(body)), ms)
+	res.OK = true
+	res.Msg = fmt.Sprintf("la página responde 200 (%q) en %d ms", strings.TrimSpace(string(body)), res.MS)
+	return res
+}
+
+// startOnionWatch prueba la página onion cada minuto desde el propio bot y por
+// su Tor. Guarda el resultado para la tarjeta del panel y para el comando, así
+// no hace falta mandar .onion para saber si la página responde.
+func startOnionWatch() {
+	onionWatchOnce.Do(func() {
+		go func() {
+			lastOK, logged := false, false
+			for {
+				host := strings.TrimPrefix(onionURL(), "http://")
+				if host == "" {
+					time.Sleep(10 * time.Second)
+					continue
+				}
+				res := checkOnionPage(host, 40*time.Second)
+				setOnionCheck(res)
+				// Solo se escribe en el registro cuando el resultado cambia, para
+				// no llenar la consola con una línea por minuto.
+				if !logged || res.OK != lastOK {
+					if res.OK {
+						logInfo("web", "Prueba automática de la página onion: %s", res.Msg)
+					} else {
+						logWarn("web", "Prueba automática de la página onion: %s", res.Msg)
+					}
+					lastOK, logged = res.OK, true
+				}
+				time.Sleep(onionCheckEvery)
+			}
+		}()
+	})
 }
 
 // publishOnion lee la dirección que publicó Tor y la deja lista para el comando.
@@ -12611,12 +12667,12 @@ func publishOnion(dir string) {
 		pct, last := torBootstrap(logPath)
 		if pct >= 100 {
 			logInfo("web", "Página onion en línea: http://%s", host)
-			msg := checkOnionPage(host, 90*time.Second)
-			setOnionCheck(msg)
-			if strings.HasPrefix(msg, "la página responde 200") {
-				logInfo("web", "Prueba de la página onion: %s", msg)
+			res := checkOnionPage(host, 90*time.Second)
+			setOnionCheck(res)
+			if res.OK {
+				logInfo("web", "Prueba de la página onion: %s", res.Msg)
 			} else {
-				logWarn("web", "Prueba de la página onion: %s", msg)
+				logWarn("web", "Prueba de la página onion: %s", res.Msg)
 			}
 			return
 		}
@@ -12650,6 +12706,7 @@ func startStatusServer() {
 		}
 	}()
 	logInfo("web", "Panel en vivo en %s", webLocalURL())
+	startOnionWatch()
 }
 
 func stopStatusServer() {
@@ -12759,6 +12816,10 @@ type webState struct {
 	Logs       []webLog      `json:"logs"`
 	Downloads  []webDownload `json:"downloads"`
 	Onion      string        `json:"onion"`
+	OnionOK    bool          `json:"onion_ok"`
+	OnionMS    int64         `json:"onion_ms"`
+	OnionMsg   string        `json:"onion_msg"`
+	OnionAge   int64         `json:"onion_age"`
 	Local      string        `json:"local"`
 }
 
@@ -12804,6 +12865,12 @@ func buildWebState() webState {
 	}
 	if ts.state == "ready" && !ts.since.IsZero() {
 		s.TorUptime = int64(time.Since(ts.since).Seconds())
+	}
+	chk := onionCheckState()
+	s.OnionOK, s.OnionMS, s.OnionMsg = chk.OK, chk.MS, chk.Msg
+	s.OnionAge = -1
+	if !chk.At.IsZero() {
+		s.OnionAge = int64(time.Since(chk.At).Seconds())
 	}
 	for _, h := range mv.hits {
 		s.Hits = append(s.Hits, webHit{
@@ -12906,6 +12973,10 @@ footer{color:var(--dim);font-size:11px;margin-top:14px;text-align:center}
 <div class="card">
 <h2>Página onion</h2>
 <div class="onion" id="onion">—</div>
+<div class="row" style="margin-top:10px"><span>Prueba automática</span><span id="onChk">—</span></div>
+<div class="row"><span>Respuesta</span><span id="onMs">—</span></div>
+<div class="row"><span>Última prueba</span><span id="onAt">—</span></div>
+<div class="empty" id="onErr" style="margin-top:6px;word-break:break-word"></div>
 <div class="row" style="margin-top:10px"><span>Local</span><span id="local">—</span></div>
 <div class="row"><span>Iniciado</span><span id="started">—</span></div>
 </div>
@@ -12950,6 +13021,12 @@ q('torUp').textContent=s.tor_state==='ready'?dur(s.tor_uptime):'—';
 q('req').textContent=s.req;q('fails').textContent=s.fails;
 q('bytes').textContent=bytes(s.bytes);q('direct').textContent=s.direct;
 q('onion').textContent=s.onion||'sin dirección todavía';
+const chk=q('onChk'),chkMs=q('onMs'),chkAt=q('onAt'),chkErr=q('onErr');
+if(!s.onion_msg){chk.textContent='esperando la primera prueba';chk.className='status-connecting';chkMs.textContent='—';chkAt.textContent='—';chkErr.textContent='';}
+else{chk.textContent=s.onion_ok?'responde':'no responde';chk.className=s.onion_ok?'status-online':'status-offline';
+chkMs.textContent=s.onion_ok?('en '+s.onion_ms+' ms'):'—';
+chkAt.textContent=s.onion_age>=0?('hace '+dur(s.onion_age)):'—';
+chkErr.textContent=s.onion_ok?'':s.onion_msg;}
 q('local').textContent=s.local;q('started').textContent=s.started;
 const hb=q('hits');
 if(!s.hits||!s.hits.length){hb.innerHTML='<tr><td colspan="4" class="empty">Todavía no hay consultas por Tor.</td></tr>';}
