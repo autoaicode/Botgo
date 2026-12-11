@@ -102,7 +102,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.28.0"
+	botVersion = "1.28.1"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -2779,6 +2779,14 @@ func (c *msgCtx) cmdOnion() {
 		fmt.Fprintf(&sb, "El .onion todavía no está listo (Tor va por el %d%%).\n", pct)
 		if last != "" {
 			fmt.Fprintf(&sb, "Último aviso de Tor: %s\n", clampText(last, 200))
+		}
+		estado := "no existe"
+		if _, err := os.Stat(filepath.Join(onionDirPath(), "hostname")); err == nil {
+			estado = "existe"
+		}
+		fmt.Fprintf(&sb, "📁 %s/hostname: %s\n", onionDirPath(), estado)
+		for _, l := range torLogLastLines(3) {
+			fmt.Fprintf(&sb, "• %s\n", clampText(l, 160))
 		}
 		sb.WriteString("\n")
 	}
@@ -12272,7 +12280,12 @@ func startTorInner() error {
 	if torPortOpen() {
 		torMarkReady(0, true)
 		logInfo("tor", "Ya hay un Tor abierto en %s; lo reutilizo", torSocksHost)
-		logWarn("web", "Tor externo: el .onion solo se publica con el Tor que arranca el bot")
+		if host := readOnionHost(onionDirPath(), 0); host != "" {
+			setOnionURL(host)
+			logInfo("web", "Ese Tor ya publica el panel en http://%s", host)
+		} else {
+			logWarn("web", "Tor externo: el .onion solo se publica con el Tor que arranca el bot")
+		}
 		return nil
 	}
 	torMark("starting", "")
@@ -12283,7 +12296,7 @@ func startTorInner() error {
 		}
 	}
 
-	dir := filepath.Join(filepath.Dir(dbPath), "tor")
+	dir := torDirPath()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("no pude crear la carpeta de Tor: %v", err)
 	}
@@ -12294,7 +12307,7 @@ func startTorInner() error {
 	}
 
 	// Además del SOCKS5, Tor publica el panel web como servicio onion.
-	onionDir := filepath.Join(dir, "onion")
+	onionDir := onionDirPath()
 	cmd := exec.Command("tor",
 		"--SocksPort", torSocksHost,
 		"--DataDirectory", dir,
@@ -12466,9 +12479,39 @@ func readOnionHost(dir string, wait time.Duration) string {
 	}
 }
 
+// torDirPath es la carpeta de Tor del bot, en ruta absoluta. Tor resuelve las
+// rutas relativas desde su propio directorio de trabajo, así que una ruta
+// relativa puede acabar en otro sitio.
+func torDirPath() string {
+	dir := filepath.Join(filepath.Dir(dbPath), "tor")
+	if abs, err := filepath.Abs(dir); err == nil {
+		return abs
+	}
+	return dir
+}
+
+// onionDirPath es la carpeta del servicio onion: guarda hostname y las claves.
+func onionDirPath() string { return filepath.Join(torDirPath(), "onion") }
+
 // onionLogPath es el registro que escribe el Tor del bot.
-func onionLogPath() string {
-	return filepath.Join(filepath.Dir(dbPath), "tor", "tor.log")
+func onionLogPath() string { return filepath.Join(torDirPath(), "tor.log") }
+
+// torLogLastLines devuelve las últimas n líneas del registro de Tor.
+func torLogLastLines(n int) []string {
+	b, err := os.ReadFile(onionLogPath())
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, l := range strings.Split(string(b), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			out = append(out, l)
+		}
+	}
+	if len(out) > n {
+		out = out[len(out)-n:]
+	}
+	return out
 }
 
 var torBootstrapRe = regexp.MustCompile(`Bootstrapped (\d+)%`)
