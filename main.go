@@ -21,6 +21,7 @@
 //	GITHUB_TOKEN     token de solo lectura si el repositorio es privado
 //	CLEAN_INTERVAL   horas entre limpiezas de archivos temporales (por defecto 6)
 //	CLEAN_AFTER      horas antes de borrar una descarga temporal (por defecto 3)
+//	TOR              auto, on u off: manda el tráfico por la red onion (auto = sí en Termux)
 package main
 
 import (
@@ -52,6 +53,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -98,7 +100,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.24.9"
+	botVersion = "1.25.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -300,6 +302,21 @@ func main() {
 
 	client.AddEventHandler(app.onEvent)
 
+	// Red onion: en Termux todo sale por Tor (TOR=off lo evita). Si Tor no
+	// arranca, el bot sigue con la conexión normal para no quedarse apagado.
+	if torWanted() {
+		fmt.Println("🧅 Preparando Tor...")
+		if err := startTor(); err != nil {
+			fmt.Println("⚠️  Sin Tor:", err)
+			fmt.Println("   El bot seguirá con la conexión normal.")
+		} else if err := useTor(client); err != nil {
+			fmt.Println("⚠️  No pude usar Tor:", err)
+			fmt.Println("   El bot seguirá con la conexión normal.")
+		} else {
+			fmt.Println("🧅 Tor listo: el tráfico del bot va por la red onion.")
+		}
+	}
+
 	if aiKey != "" && !aiModelAllowed() {
 		fmt.Printf("⚠️  AI_MODEL=%q no está en AI_MODELS (%s); .ai quedará desactivado.\n", aiModel, strings.Join(aiModels, ", "))
 	}
@@ -339,6 +356,7 @@ func main() {
 
 	stopping.Store(true)
 	client.Disconnect()
+	stopTor()
 	hud.shutdown()
 	fmt.Println("\n👋 Bot detenido.")
 }
@@ -11740,6 +11758,166 @@ func chargeState(plugged, status string) string {
 		carga = "descargando"
 	}
 	return carga
+}
+
+// ─────────────────────────── Red onion (Tor) ───────────────────────────
+
+const (
+	// Proxy SOCKS5 local que abre Tor.
+	torSocksHost = "127.0.0.1:9050"
+	torSocksURL  = "socks5://127.0.0.1:9050"
+	// Lo que puede tardar Tor en abrir el puerto tras arrancar.
+	torBootWait = 90 * time.Second
+	// Tope para instalar el paquete tor con pkg.
+	torInstallCap = 15 * time.Minute
+)
+
+var (
+	torMu    sync.Mutex
+	torProc  *exec.Cmd // el Tor que arrancó el bot (nil si se reutilizó uno abierto)
+	torLog   *os.File
+	torReady atomic.Bool
+)
+
+// torWanted dice si el bot debe salir a Internet por Tor. En Termux va
+// encendido por defecto; TOR=off lo apaga y TOR=on lo fuerza en cualquier sitio.
+func torWanted() bool {
+	switch strings.ToLower(strings.TrimSpace(envOr("TOR", "auto"))) {
+	case "off", "no", "0", "false", "nunca", "never":
+		return false
+	case "on", "yes", "1", "true", "si", "sí":
+		return true
+	}
+	return inTermux()
+}
+
+func torPortOpen() bool {
+	conn, err := net.DialTimeout("tcp", torSocksHost, 2*time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+// startTor deja Tor escuchando en 127.0.0.1:9050. Si ya hay uno abierto lo
+// reutiliza; si falta el binario, instala el paquete con pkg (Termux).
+func startTor() error {
+	if torPortOpen() {
+		return nil
+	}
+	if _, err := exec.LookPath("tor"); err != nil {
+		if err := installTorPackage(); err != nil {
+			return err
+		}
+	}
+
+	dir := filepath.Join(filepath.Dir(dbPath), "tor")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("no pude crear la carpeta de Tor: %v", err)
+	}
+	logPath := filepath.Join(dir, "tor.log")
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("no pude abrir el registro de Tor: %v", err)
+	}
+
+	cmd := exec.Command("tor",
+		"--SocksPort", torSocksHost,
+		"--DataDirectory", dir,
+		"--Log", "notice stdout",
+	)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		logFile.Close()
+		return fmt.Errorf("no pude arrancar Tor: %v", err)
+	}
+
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+
+	deadline := time.Now().Add(torBootWait)
+	for {
+		if torPortOpen() {
+			torMu.Lock()
+			torProc, torLog = cmd, logFile
+			torMu.Unlock()
+			return nil
+		}
+		select {
+		case <-exited:
+			logFile.Close()
+			return fmt.Errorf("Tor se cerró al arrancar; revisa %s", logPath)
+		default:
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			logFile.Close()
+			return errors.New("Tor no abrió el puerto 9050 a tiempo")
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// installTorPackage instala Tor con pkg. Solo funciona en Termux.
+func installTorPackage() error {
+	bin := pkgBin()
+	if bin == "" {
+		return errors.New("tor no está instalado y no hay pkg para instalarlo")
+	}
+	fmt.Println("🧅 Instalando Tor (la primera vez tarda un poco)...")
+	ctx, cancel := context.WithTimeout(context.Background(), torInstallCap)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "install", "-y", "tor")
+	cmd.Env = append(os.Environ(),
+		"DEBIAN_FRONTEND=noninteractive",
+		"DEBCONF_NONINTERACTIVE_SEEN=true",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("no pude instalar tor: %v · %s", err, clampText(strings.TrimSpace(string(out)), 300))
+	}
+	if _, err := exec.LookPath("tor"); err != nil {
+		return errors.New("el paquete tor se instaló, pero el comando tor no aparece en PATH")
+	}
+	return nil
+}
+
+// useTor manda el tráfico del bot por el SOCKS5 de Tor: WhatsApp (websocket,
+// mensajes y medios) y las descargas. GitHub se queda directo, porque bajar el
+// binario de una actualización por la red onion tarda demasiado.
+func useTor(client *whatsmeow.Client) error {
+	if err := client.SetProxyAddress(torSocksURL); err != nil {
+		return fmt.Errorf("no pude configurar el proxy de WhatsApp: %v", err)
+	}
+	proxyURL, err := url.Parse(torSocksURL)
+	if err != nil {
+		return err
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = func(r *http.Request) (*url.URL, error) {
+		switch {
+		case strings.HasSuffix(r.URL.Hostname(), "github.com"),
+			strings.HasSuffix(r.URL.Hostname(), "githubusercontent.com"):
+			return nil, nil
+		}
+		return proxyURL, nil
+	}
+	http.DefaultTransport = tr
+	torReady.Store(true)
+	return nil
+}
+
+// stopTor apaga el Tor que arrancó el bot. No toca uno que ya estaba abierto.
+func stopTor() {
+	torMu.Lock()
+	cmd := torProc
+	torProc = nil
+	torMu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+	}
 }
 
 // inTermux dice si el bot corre dentro de Termux.
