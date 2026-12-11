@@ -432,6 +432,7 @@ Todas usan APIs públicas gratuitas (ninguna necesita clave):
 | `.claves` | Qué claves usa el bot y cuáles son gratis |
 | `.buscar <texto>` | Encuentra un comando por nombre o tema |
 | `.info` / `.salud` | Tus datos de WhatsApp / estado del bot |
+| `.dispositivo` | Datos del teléfono: modelo, Android, procesador, RAM, almacenamiento, batería y temperatura |
 
 ### Diversión
 

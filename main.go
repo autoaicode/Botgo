@@ -98,7 +98,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.24.8"
+	botVersion = "1.24.9"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -2298,6 +2298,8 @@ func (app *App) initCommands() {
 		desc: "Tus datos de WhatsApp", cat: "Utilidades", run: (*msgCtx).cmdInfo})
 	add(&command{name: "salud", aliases: []string{"health"}, usage: ".salud",
 		desc: "Estado del bot y de la API", cat: "Utilidades", run: (*msgCtx).cmdSalud})
+	add(&command{name: "dispositivo", aliases: []string{"device", "telefono", "celular"}, usage: ".dispositivo",
+		desc: "Datos del teléfono: modelo, RAM, CPU, almacenamiento y batería", cat: "Utilidades", run: (*msgCtx).cmdDispositivo})
 
 	// Datos y consultas rápidas
 	add(&command{name: "cripto", aliases: []string{"coin"}, usage: ".cripto <moneda>",
@@ -11409,6 +11411,319 @@ func readSysFile(path string) string {
 }
 
 // chargeState traduce al español cómo está la batería.
+// ─────────────────────── Datos del dispositivo ───────────────────────
+
+// propLineRe separa las líneas de `getprop`, del tipo [clave]: [valor].
+var propLineRe = regexp.MustCompile(`^\[([^\]]+)\]: \[(.*)\]$`)
+
+// cmdDispositivo muestra lo que el bot puede ver del teléfono donde corre:
+// modelo, Android, procesador, RAM, almacenamiento y batería. Todo se lee de
+// /proc, /sys y `getprop`, así que no hace falta root.
+func (c *msgCtx) cmdDispositivo() {
+	c.reply(deviceReport())
+}
+
+func deviceReport() string {
+	props := androidProps()
+	var sb strings.Builder
+	sb.WriteString("📱 *Datos del dispositivo*\n\n")
+
+	model := strings.TrimSpace(props["ro.product.model"])
+	brand := strings.TrimSpace(props["ro.product.manufacturer"])
+	switch {
+	case model != "" && brand != "":
+		fmt.Fprintf(&sb, "• Equipo: *%s* (%s)\n", model, brand)
+	case model != "":
+		fmt.Fprintf(&sb, "• Equipo: *%s*\n", model)
+	default:
+		if host, err := os.Hostname(); err == nil && host != "" {
+			fmt.Fprintf(&sb, "• Equipo: *%s*\n", host)
+		}
+	}
+
+	sistema := ""
+	if rel := strings.TrimSpace(props["ro.build.version.release"]); rel != "" {
+		sistema = "Android " + rel
+		if sdk := strings.TrimSpace(props["ro.build.version.sdk"]); sdk != "" {
+			sistema += " (API " + sdk + ")"
+		}
+		if patch := strings.TrimSpace(props["ro.build.version.security_patch"]); patch != "" {
+			sistema += " · parche " + patch
+		}
+	} else {
+		sistema = runtime.GOOS + "/" + runtime.GOARCH
+	}
+	if kernel := strings.TrimSpace(readSysFile("/proc/sys/kernel/osrelease")); kernel != "" {
+		sistema += " · kernel " + kernel
+	}
+	fmt.Fprintf(&sb, "• Sistema: %s\n", sistema)
+
+	cpu := firstText(strings.TrimSpace(props["ro.soc.model"]), strings.TrimSpace(props["ro.board.platform"]), cpuModelName())
+	cpuLine := fmt.Sprintf("• Procesador: %d núcleos", runtime.NumCPU())
+	if cpu != "" {
+		cpuLine = "• Procesador: *" + cpu + "* · " + fmt.Sprintf("%d núcleos", runtime.NumCPU())
+	}
+	if mhz := cpuMaxMHz(); mhz > 0 {
+		cpuLine += fmt.Sprintf(" · hasta %.2f GHz", mhz/1000)
+	}
+	if abi := firstText(strings.TrimSpace(props["ro.product.cpu.abi"]), runtime.GOARCH); abi != "" {
+		cpuLine += " (" + abi + ")"
+	}
+	sb.WriteString(cpuLine + "\n")
+
+	if used, total, ok := readMemInfo(); ok && total > 0 {
+		fmt.Fprintf(&sb, "• RAM: *%s* libres de %s · usando %.0f%%\n",
+			hudBytes(total-used), hudBytes(total), float64(used)/float64(total)*100)
+	}
+
+	dir := filepath.Dir(dbPath)
+	if free, total, ok := diskSpace(dir); ok && total > 0 {
+		fmt.Fprintf(&sb, "• Almacenamiento: *%s* libres de %s · usando %.0f%%\n",
+			hudBytes(free), hudBytes(total), float64(total-free)/float64(total)*100)
+	}
+	if dir != "" && dir != "." {
+		fmt.Fprintf(&sb, "• Carpeta del bot: %s\n", hudBytes(dirSize(dir)))
+	}
+
+	for _, line := range batteryDetailLines() {
+		sb.WriteString(line + "\n")
+	}
+
+	if up, ok := systemUptime(); ok {
+		fmt.Fprintf(&sb, "• Sistema encendido: %s\n", formatUptime(up))
+	}
+	fmt.Fprintf(&sb, "• Bot encendido: %s\n", formatUptime(time.Since(startTime)))
+	if inTermux() {
+		sb.WriteString("• Termux: sí")
+	} else {
+		sb.WriteString("• Termux: no")
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+// androidProps lee todas las propiedades de Android con `getprop`. Fuera de
+// Termux/Android devuelve un mapa vacío y el informe sigue con lo que sabe Go.
+func androidProps() map[string]string {
+	props := map[string]string{}
+	bin, err := exec.LookPath("getprop")
+	if err != nil {
+		return props
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin).Output()
+	if err != nil {
+		return props
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if m := propLineRe.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			props[m[1]] = m[2]
+		}
+	}
+	return props
+}
+
+// cpuModelName busca el nombre del procesador en /proc/cpuinfo.
+func cpuModelName() string {
+	for _, line := range strings.Split(readSysFile("/proc/cpuinfo"), "\n") {
+		key, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(key) {
+		case "Hardware", "model name", "Processor", "cpu model":
+			// Algunos kernels publican "unknown"; no sirve de nada mostrarlo.
+			if v := strings.TrimSpace(val); v != "" && !strings.EqualFold(v, "unknown") && v != "0" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+// cpuMaxMHz devuelve la frecuencia máxima vista en cpufreq (en MHz). Los
+// núcleos grandes suelen estar en los índices altos, así que se revisan todos.
+func cpuMaxMHz() float64 {
+	max := 0.0
+	for i := 0; i < runtime.NumCPU(); i++ {
+		p := fmt.Sprintf("/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i)
+		if v := parseNum(readSysFile(p)); v > max {
+			max = v
+		}
+	}
+	return max / 1000
+}
+
+// diskSpace devuelve el espacio libre y el total (en bytes) de la partición que
+// contiene path. Usa `df -k`, que existe en Termux, Linux y macOS.
+func diskSpace(path string) (free, total uint64, ok bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "df", "-k", path).Output()
+	if err != nil {
+		// La carpeta puede no existir todavía (por ejemplo sessions/ antes del
+		// primer arranque): se pregunta por la carpeta actual.
+		out, err = exec.CommandContext(ctx, "df", "-k", ".").Output()
+		if err != nil {
+			return 0, 0, false
+		}
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) < 2 {
+		return 0, 0, false
+	}
+	fields := strings.Fields(lines[len(lines)-1])
+	if len(fields) < 4 {
+		return 0, 0, false
+	}
+	blocks := parseNum(fields[1])
+	avail := parseNum(fields[3])
+	if blocks <= 0 {
+		return 0, 0, false
+	}
+	return uint64(avail * 1024), uint64(blocks * 1024), true
+}
+
+// dirSize suma el tamaño de los archivos de una carpeta.
+func dirSize(path string) uint64 {
+	var total uint64
+	_ = filepath.WalkDir(path, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			total += uint64(info.Size())
+		}
+		return nil
+	})
+	return total
+}
+
+// systemUptime dice cuánto lleva encendido el teléfono (desde /proc/uptime).
+func systemUptime() (time.Duration, bool) {
+	fields := strings.Fields(readSysFile("/proc/uptime"))
+	if len(fields) == 0 {
+		return 0, false
+	}
+	secs, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || secs <= 0 {
+		return 0, false
+	}
+	return time.Duration(secs * float64(time.Second)), true
+}
+
+// sysfsBattery devuelve el uevent de la batería sin el prefijo POWER_SUPPLY_.
+func sysfsBattery() map[string]string {
+	dirs, err := filepath.Glob("/sys/class/power_supply/*")
+	if err != nil {
+		return nil
+	}
+	for _, dir := range dirs {
+		vals := map[string]string{}
+		for _, line := range strings.Split(readSysFile(filepath.Join(dir, "uevent")), "\n") {
+			key, val, ok := strings.Cut(strings.TrimSpace(line), "=")
+			if ok {
+				vals[strings.TrimPrefix(key, "POWER_SUPPLY_")] = val
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(vals["TYPE"]), "battery") {
+			return vals
+		}
+	}
+	return nil
+}
+
+// batteryDetailLines arma las líneas de batería del informe: porcentaje, estado
+// de carga, capacidad de diseño y detalles (temperatura, voltaje, consumo).
+func batteryDetailLines() []string {
+	vals := sysfsBattery()
+	if len(vals) == 0 {
+		if pct, carga, ok := batteryReading(); ok {
+			return []string{fmt.Sprintf("• Batería: *%d%%* (%s)", pct, carga)}
+		}
+		if inTermux() {
+			return []string{"• Batería: sin dato (instala la app Termux:API)"}
+		}
+		return nil
+	}
+	pct, err := strconv.Atoi(strings.TrimSpace(vals["CAPACITY"]))
+	if err != nil || pct < 0 || pct > 100 {
+		return nil
+	}
+	line := fmt.Sprintf("• Batería: *%d%%* (%s)", pct, chargeState(vals["PLUGGED"], vals["STATUS"]))
+	if mAh := batteryCapacityMAh(vals); mAh > 0 {
+		line += fmt.Sprintf(" · %.0f mAh", mAh)
+	}
+	var details []string
+	if t, ok := batteryTenths(vals["TEMP"]); ok {
+		details = append(details, fmt.Sprintf("%.1f °C", t))
+	}
+	if v := parseNum(vals["VOLTAGE_NOW"]); v > 0 {
+		details = append(details, fmt.Sprintf("%.2f V", v/1e6))
+	}
+	if cur := parseNum(vals["CURRENT_NOW"]); cur != 0 {
+		details = append(details, fmt.Sprintf("%.0f mA", cur/1000))
+	}
+	if h := batteryHealth(vals["HEALTH"]); h != "" {
+		details = append(details, "salud: "+h)
+	}
+	if tech := strings.TrimSpace(vals["TECHNOLOGY"]); tech != "" {
+		details = append(details, tech)
+	}
+	out := []string{line}
+	if len(details) > 0 {
+		out = append(out, "  "+strings.Join(details, " · "))
+	}
+	return out
+}
+
+// batteryCapacityMAh calcula la capacidad de diseño. Android la publica en
+// µAh (CHARGE_FULL_DESIGN) o, en algunos equipos, en µWh y µV.
+func batteryCapacityMAh(vals map[string]string) float64 {
+	if v := parseNum(vals["CHARGE_FULL_DESIGN"]); v > 0 {
+		return v / 1000
+	}
+	if v := parseNum(vals["CHARGE_FULL"]); v > 0 {
+		return v / 1000
+	}
+	if e, volt := parseNum(vals["ENERGY_FULL_DESIGN"]), parseNum(vals["VOLTAGE_MIN_DESIGN"]); e > 0 && volt > 0 {
+		return e / volt * 1000
+	}
+	return 0
+}
+
+func batteryTenths(s string) (float64, bool) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	// Android publica la temperatura en décimas de grado: 315 = 31.5 °C.
+	return v / 10, true
+}
+
+func batteryHealth(s string) string {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "GOOD":
+		return "buena"
+	case "OVERHEAT":
+		return "caliente"
+	case "COLD":
+		return "fría"
+	case "DEAD":
+		return "agotada"
+	case "OVER_VOLTAGE":
+		return "voltaje alto"
+	case "UNSPECIFIED_FAILURE", "FAILURE":
+		return "con fallo"
+	}
+	return ""
+}
+
+func parseNum(s string) float64 {
+	v, _ := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	return v
+}
+
 func chargeState(plugged, status string) string {
 	carga := "descargando"
 	if p := strings.ToUpper(strings.TrimSpace(plugged)); p != "" && p != "UNPLUGGED" {
