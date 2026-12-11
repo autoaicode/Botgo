@@ -11,6 +11,7 @@
 //	DB_PATH          archivo de sesión SQLite (por defecto sessions/botgo.db)
 //	OWNER_NUMBER     número del dueño (obligatorio para .update restringido)
 //	LOG_LEVEL        DEBUG, INFO, WARN o ERROR (por defecto ERROR)
+//	LOG_FILE         archivo del registro (por defecto sessions/botgo.log; "off" lo apaga)
 //	WARN_LIMIT       avisos antes de expulsar (por defecto 3)
 //	AI_API_KEY       clave de la API de IA (si falta, .ai queda desactivado)
 //	AI_BASE_URL      base OpenAI-compatible (por defecto https://api.z.ai/api/paas/v4)
@@ -100,7 +101,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.25.0"
+	botVersion = "1.26.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -238,6 +239,7 @@ func main() {
 	}
 
 	printBootBanner()
+	logInfo("bot", "%s v%s arrancando · %s/%s", botName, botVersion, runtime.GOOS, runtime.GOARCH)
 
 	if runtime.GOOS == "android" {
 		fmt.Println("📱 Termux detectado. Para dejarlo encendido: `termux-wake-lock` (y desactiva la optimización de batería para Termux).")
@@ -305,16 +307,15 @@ func main() {
 	// Red onion: en Termux todo sale por Tor (TOR=off lo evita). Si Tor no
 	// arranca, el bot sigue con la conexión normal para no quedarse apagado.
 	if torWanted() {
-		fmt.Println("🧅 Preparando Tor...")
 		if err := startTor(); err != nil {
-			fmt.Println("⚠️  Sin Tor:", err)
-			fmt.Println("   El bot seguirá con la conexión normal.")
+			logWarn("tor", "Sin Tor: %v · el bot sigue con la conexión normal", err)
 		} else if err := useTor(client); err != nil {
-			fmt.Println("⚠️  No pude usar Tor:", err)
-			fmt.Println("   El bot seguirá con la conexión normal.")
+			logWarn("tor", "No pude usar Tor: %v · el bot sigue con la conexión normal", err)
 		} else {
-			fmt.Println("🧅 Tor listo: el tráfico del bot va por la red onion.")
+			logInfo("tor", "Todo el tráfico del bot sale por la red onion")
 		}
+	} else {
+		logInfo("tor", "Tor apagado (TOR=off): el bot sale directo")
 	}
 
 	if aiKey != "" && !aiModelAllowed() {
@@ -322,6 +323,7 @@ func main() {
 	}
 
 	if client.Store.ID == nil {
+		logInfo("wa", "Sin sesión guardada en %s · pidiendo número", dbPath)
 		fmt.Println("🔗 No hay sesión guardada en", dbPath)
 		number, err := askPhone()
 		if err != nil {
@@ -335,6 +337,7 @@ func main() {
 			fatal("%v", err)
 		}
 	} else {
+		logInfo("wa", "Sesión de %s encontrada · reconectando", client.Store.ID.User)
 		fmt.Printf("📱 Sesión encontrada (%s) en %s. Reconectando...\n", client.Store.ID.User, dbPath)
 		hud.activate()
 		if err := client.Connect(); err != nil {
@@ -357,7 +360,9 @@ func main() {
 	stopping.Store(true)
 	client.Disconnect()
 	stopTor()
+	logInfo("bot", "Bot detenido")
 	hud.shutdown()
+	logs.close()
 	fmt.Println("\n👋 Bot detenido.")
 }
 
@@ -918,8 +923,8 @@ func (h *consoleHUD) shutdown() {
 
 // setOnline marca la conexión: primero el aviso de conectado y luego la espera.
 func (h *consoleHUD) setOnline() {
+	logInfo("wa", "Conectado a WhatsApp")
 	if h == nil || !h.enabled {
-		fmt.Println("✅ Conectado a WhatsApp.")
 		return
 	}
 	h.activate()
@@ -942,10 +947,9 @@ func (h *consoleHUD) setOffline() {
 	h.offlineNotified = true
 	h.offline = true
 	h.connected = false
-	enabled := h.enabled
 	h.mu.Unlock()
-	if !enabled && !already {
-		fmt.Println("📡 Sin Internet. Reconectando cuando vuelva la red...")
+	if !already {
+		logWarn("net", "Sin Internet · reconectando cuando vuelva la red")
 	}
 }
 
@@ -1044,6 +1048,30 @@ func (h *consoleHUD) draw() {
 	width, inner := hudLayout()
 	var b strings.Builder
 	b.WriteString("\033[H")
+
+	// Barra fija de estado: versión, WhatsApp, Tor, tiempo encendido y
+	// actividad. Siempre en la primera línea, para leer el bot de un vistazo.
+	if !updating {
+		wa := "⚪ WhatsApp"
+		switch {
+		case offline:
+			wa = "📡 sin Internet"
+		case connected:
+			wa = "🟢 WhatsApp"
+		}
+		tor := "⭕ apagado"
+		switch torSnapshot().state {
+		case "starting":
+			tor = "⏳ arrancando"
+		case "ready":
+			tor = "🟢 en línea"
+		case "failed":
+			tor = "🔴 error"
+		}
+		hdr := fmt.Sprintf(" 🦈 %s v%s  ·  %s  ·  🧅 Tor %s  ·  ⏱ %s  ·  🐟 %d  ·  🎣 %d",
+			botName, botVersion, wa, tor, formatUptime(now.Sub(start)), msgs, cmds)
+		b.WriteString(clrDim + hudTrunc(hdr, width-1) + clrReset + "\n")
+	}
 
 	// Los mensajes van en su propia tarjeta, sin animación: al terminar se
 	// borra y vuelve la pantalla de espera animada.
@@ -1210,11 +1238,117 @@ func (h *consoleHUD) draw() {
 			b.WriteString("  " + clrPink + ln + clrReset + "\n")
 		}
 	}
+	if !updating {
+		b.WriteString("\n")
+		b.WriteString(hudTorPanel(width, inner))
+		b.WriteString(hudLogPanel(width, inner))
+	}
 	if block := hudDownloadsBlock(dls, width, inner); block != "" {
 		b.WriteString(block)
 	}
 	b.WriteString("\033[J")
 	fmt.Print(b.String())
+}
+
+// hudSection abre una sección compacta con su título, para que el estado, el
+// registro y el tráfico queden en bloques separados y ordenados.
+func hudSection(title string, width int, color string) string {
+	head := "  ├─ " + title + " "
+	n := width - 1 - hudCells(head) - 2
+	if n < 2 {
+		n = 2
+	}
+	return color + head + strings.Repeat("─", n) + "┤" + clrReset + "\n"
+}
+
+// hudTorPanel muestra el estado de Tor y un resumen del tráfico onion: cuántas
+// consultas salieron, fallos, bytes y las últimas peticiones con su respuesta.
+func hudTorPanel(width, inner int) string {
+	st := torSnapshot()
+	m := onion.snapshot(2)
+	title, color := "🧅 Tor · ⭕ apagado", clrDim
+	detail := "TOR=off: el bot sale directo a Internet"
+	switch st.state {
+	case "starting":
+		title, color = "🧅 Tor · ⏳ arrancando", clrYellow
+		detail = "Abriendo el túnel en " + torSocksURL
+	case "ready":
+		title, color = "🧅 Tor · ✅ en línea", clrGreen
+		detail = torSocksURL + " · "
+		switch {
+		case st.pid > 0:
+			detail += fmt.Sprintf("pid %d · ", st.pid)
+		case st.external:
+			detail += "Tor externo · "
+		}
+		detail += "⏱ " + formatUptime(time.Since(st.since))
+		if st.whatsapp {
+			detail += " · WhatsApp ✅"
+		} else {
+			detail += " · WhatsApp directo"
+		}
+	case "failed":
+		title, color = "🧅 Tor · ❌ sin conexión", clrRed
+		detail = firstText(st.detail, "Tor no arrancó") + " · el bot sale directo"
+	}
+	var b strings.Builder
+	b.WriteString(hudSection(title, width, color))
+	for _, ln := range hudWrap(detail, inner) {
+		b.WriteString("  " + color + "│" + clrReset + " " + ln + "\n")
+	}
+	traffic := fmt.Sprintf("⬆️ %d consultas · ❌ %d fallos · 📊 %s · ⏭ %d directas",
+		m.reqs, m.fails, hudBytes(uint64(m.bytes)), m.direct)
+	for _, ln := range hudWrap(traffic, inner) {
+		b.WriteString("  " + color + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
+	}
+	for i := len(m.hits) - 1; i >= 0; i-- {
+		h := m.hits[i]
+		res := fmt.Sprintf("%d", h.status)
+		if h.err != "" {
+			res = "❌"
+		}
+		size := "—"
+		if h.size > 0 {
+			size = hudBytes(uint64(h.size))
+		}
+		line := fmt.Sprintf("%s %s%s → %s · %d ms · %s", h.method, h.host, clampText(h.path, 40), res, h.took.Milliseconds(), size)
+		for _, ln := range hudWrap(line, inner) {
+			b.WriteString("  " + color + "│" + clrReset + " " + clrDim + ln + clrReset + "\n")
+		}
+	}
+	return b.String()
+}
+
+// hudLogPanel pinta las últimas líneas del registro central, con color por
+// nivel y el nombre del archivo, para tener todo en una sola pantalla.
+func hudLogPanel(width, inner int) string {
+	entries := logs.recent(3)
+	if len(entries) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(hudSection("🗒 registro · "+firstText(logs.path, "sin archivo"), width, clrCyan))
+	for _, e := range entries {
+		color := clrDim
+		switch e.level {
+		case "INFO":
+			color = clrGreen
+		case "WARN":
+			color = clrYellow
+		case "ERROR":
+			color = clrRed
+		}
+		line := fmt.Sprintf("%s %s %s: %s", e.at.Format("15:04:05"), e.level, e.scope, e.msg)
+		for i, ln := range hudWrap(line, inner) {
+			prefix := "  " + clrCyan + "│" + clrReset + " "
+			if i == 0 {
+				b.WriteString(prefix + color + "▸ " + clrReset + ln + "\n")
+			} else {
+				b.WriteString(prefix + "  " + ln + "\n")
+			}
+		}
+	}
+	return b.String()
 }
 
 // hudLayout mide la terminal en cada fotograma para que el marco se adapte al
@@ -11760,6 +11894,117 @@ func chargeState(plugged, status string) string {
 	return carga
 }
 
+// ─────────────────────────── Registro (logs) ───────────────────────────
+
+const (
+	// Líneas que la consola guarda en memoria para el panel «registro».
+	logRingSize = 60
+	// Tope de una línea de registro.
+	logLineMax = 500
+)
+
+type logEntry struct {
+	at    time.Time
+	level string
+	scope string
+	msg   string
+}
+
+// logHub es el registro central del bot: guarda las últimas líneas en memoria
+// (el panel de la consola las pinta), las escribe en un archivo con fecha y
+// hora, y las imprime en la consola cuando no hay animación.
+type logHub struct {
+	mu    sync.Mutex
+	ring  []logEntry
+	file  *os.File
+	path  string
+	plain bool
+}
+
+var logs = newLogHub()
+
+func newLogHub() *logHub {
+	h := &logHub{plain: !hud.enabled}
+	path := strings.TrimSpace(envOr("LOG_FILE", filepath.Join(filepath.Dir(dbPath), "botgo.log")))
+	switch strings.ToLower(path) {
+	case "", "off", "no", "0", "false":
+		return h
+	}
+	h.path = path
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return h
+	}
+	if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+		h.file = f
+	}
+	return h
+}
+
+// write encola una línea de registro. DEBUG solo pasa si LOG_LEVEL=DEBUG.
+func (l *logHub) write(level, scope, msg string) {
+	level = strings.ToUpper(strings.TrimSpace(level))
+	switch level {
+	case "DEBUG":
+		if !strings.EqualFold(logLevel, "DEBUG") {
+			return
+		}
+	case "INFO", "WARN", "ERROR":
+	default:
+		level = "INFO"
+	}
+	msg = clampText(oneLine(strings.TrimSpace(msg), logLineMax), logLineMax)
+	if msg == "" {
+		return
+	}
+	e := logEntry{at: time.Now(), level: level, scope: strings.ToLower(clampText(scope, 10)), msg: msg}
+	l.mu.Lock()
+	l.ring = append(l.ring, e)
+	if len(l.ring) > logRingSize {
+		l.ring = l.ring[len(l.ring)-logRingSize:]
+	}
+	f, plain := l.file, l.plain
+	l.mu.Unlock()
+	if f != nil {
+		fmt.Fprintf(f, "%s [%-5s] %-10s %s\n", e.at.Format("2006-01-02 15:04:05"), level, e.scope, msg)
+	}
+	if plain {
+		fmt.Printf("%s [%-5s] %-10s %s\n", e.at.Format("15:04:05"), level, e.scope, msg)
+	}
+}
+
+// recent devuelve las últimas n líneas, de la más vieja a la más nueva.
+func (l *logHub) recent(n int) []logEntry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if n <= 0 || len(l.ring) == 0 {
+		return nil
+	}
+	if n > len(l.ring) {
+		n = len(l.ring)
+	}
+	out := make([]logEntry, n)
+	copy(out, l.ring[len(l.ring)-n:])
+	return out
+}
+
+func (l *logHub) close() {
+	l.mu.Lock()
+	f := l.file
+	l.file = nil
+	l.mu.Unlock()
+	if f != nil {
+		f.Close()
+	}
+}
+
+func logAt(level, scope, format string, a ...any) {
+	logs.write(level, scope, fmt.Sprintf(format, a...))
+}
+
+func logInfo(scope, format string, a ...any) { logAt("INFO", scope, format, a...) }
+func logWarn(scope, format string, a ...any) { logAt("WARN", scope, format, a...) }
+func logErr(scope, format string, a ...any)  { logAt("ERROR", scope, format, a...) }
+
 // ─────────────────────────── Red onion (Tor) ───────────────────────────
 
 const (
@@ -11777,7 +12022,188 @@ var (
 	torProc  *exec.Cmd // el Tor que arrancó el bot (nil si se reutilizó uno abierto)
 	torLog   *os.File
 	torReady atomic.Bool
+
+	// Estado que pinta el panel de Tor de la consola.
+	torState torStatus
 )
+
+// torStatus es una foto del estado de Tor: si está apagado, arrancando, en
+// línea o con error, cuánto lleva encendido y si WhatsApp sale por él.
+type torStatus struct {
+	state    string // off, starting, ready, failed
+	detail   string
+	pid      int
+	external bool
+	since    time.Time
+	whatsapp bool
+}
+
+func torMark(state, detail string) {
+	torMu.Lock()
+	defer torMu.Unlock()
+	torState.state, torState.detail = state, detail
+	if state == "starting" {
+		torState.since = time.Now()
+	}
+}
+
+func torMarkReady(pid int, external bool) {
+	torMu.Lock()
+	defer torMu.Unlock()
+	if torState.state != "ready" {
+		torState.since = time.Now()
+	}
+	torState.state, torState.detail = "ready", ""
+	torState.pid, torState.external = pid, external
+}
+
+func torSnapshot() torStatus {
+	torMu.Lock()
+	defer torMu.Unlock()
+	return torState
+}
+
+// ── Tráfico que sale por Tor ──
+
+// torHit es una consulta que salió (o intentó salir) por la red onion.
+type torHit struct {
+	at     time.Time
+	method string
+	host   string
+	path   string
+	query  string
+	status int
+	took   time.Duration
+	size   int64
+	err    string
+	direct bool
+}
+
+// torMeter acumula el tráfico onion y lo escribe en sessions/tor/trafico.log.
+type torMeter struct {
+	mu     sync.Mutex
+	hits   []torHit
+	reqs   int
+	fails  int
+	direct int
+	bytes  int64
+	file   *os.File
+}
+
+type torMeterView struct {
+	hits   []torHit
+	reqs   int
+	fails  int
+	direct int
+	bytes  int64
+}
+
+var onion = newTorMeter()
+
+func newTorMeter() *torMeter {
+	m := &torMeter{}
+	dir := filepath.Join(filepath.Dir(dbPath), "tor")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return m
+	}
+	if f, err := os.OpenFile(filepath.Join(dir, "trafico.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+		m.file = f
+	}
+	return m
+}
+
+// directHost dice si un destino va sin Tor. GitHub se queda directo porque
+// bajar el binario de una actualización por onion tarda demasiado.
+func directHost(host string) bool {
+	h := strings.ToLower(host)
+	return strings.HasSuffix(h, "github.com") || strings.HasSuffix(h, "githubusercontent.com")
+}
+
+// record guarda una consulta en memoria (panel de la consola) y en el archivo
+// de tráfico de Tor, con hora, método, destino, resultado, duración y tamaño.
+func (m *torMeter) record(h torHit) {
+	if h.direct {
+		m.mu.Lock()
+		m.direct++
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Lock()
+	m.reqs++
+	if h.size > 0 {
+		m.bytes += h.size
+	}
+	if h.err != "" {
+		m.fails++
+	}
+	m.hits = append(m.hits, h)
+	if len(m.hits) > 12 {
+		m.hits = m.hits[len(m.hits)-12:]
+	}
+	f := m.file
+	m.mu.Unlock()
+	if f == nil {
+		return
+	}
+	result := fmt.Sprintf("%d", h.status)
+	if h.err != "" {
+		result = "ERROR " + h.err
+	}
+	size := "—"
+	if h.size > 0 {
+		size = hudBytes(uint64(h.size))
+	}
+	path := h.path
+	if q := h.query; q != "" {
+		path += "?" + q
+	}
+	fmt.Fprintf(f, "%s  [TOR]  %-6s %s%s  →  %s  ·  %d ms  ·  %s\n",
+		h.at.Format("2006-01-02 15:04:05"), h.method, h.host, clampText(path, 120), result, h.took.Milliseconds(), size)
+}
+
+// snapshot devuelve el estado actual y las últimas n consultas (sin el archivo).
+func (m *torMeter) snapshot(n int) torMeterView {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v := torMeterView{reqs: m.reqs, fails: m.fails, direct: m.direct, bytes: m.bytes}
+	if n > len(m.hits) {
+		n = len(m.hits)
+	}
+	if n > 0 {
+		v.hits = make([]torHit, n)
+		copy(v.hits, m.hits[len(m.hits)-n:])
+	}
+	return v
+}
+
+// torTransport mide cada consulta HTTP y la anota en el log de Tor. El proxy
+// real lo decide el Transport de abajo (GitHub directo, el resto por onion).
+type torTransport struct{ base http.RoundTripper }
+
+func (t *torTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	h := torHit{
+		at:     time.Now(),
+		method: r.Method,
+		host:   r.URL.Hostname(),
+		path:   r.URL.Path,
+		direct: directHost(r.URL.Hostname()),
+	}
+	if r.URL.RawQuery != "" {
+		h.query = r.URL.RawQuery
+	}
+	resp, err := t.base.RoundTrip(r)
+	h.took = time.Since(h.at)
+	if err != nil {
+		h.err = clampText(err.Error(), 160)
+	} else if resp != nil {
+		h.status = resp.StatusCode
+		if resp.ContentLength > 0 {
+			h.size = resp.ContentLength
+		}
+	}
+	onion.record(h)
+	return resp, err
+}
 
 // torWanted dice si el bot debe salir a Internet por Tor. En Termux va
 // encendido por defecto; TOR=off lo apaga y TOR=on lo fuerza en cualquier sitio.
@@ -11803,9 +12229,21 @@ func torPortOpen() bool {
 // startTor deja Tor escuchando en 127.0.0.1:9050. Si ya hay uno abierto lo
 // reutiliza; si falta el binario, instala el paquete con pkg (Termux).
 func startTor() error {
+	if err := startTorInner(); err != nil {
+		torMark("failed", err.Error())
+		return err
+	}
+	return nil
+}
+
+func startTorInner() error {
 	if torPortOpen() {
+		torMarkReady(0, true)
+		logInfo("tor", "Ya hay un Tor abierto en %s; lo reutilizo", torSocksHost)
 		return nil
 	}
+	torMark("starting", "")
+	logInfo("tor", "Arrancando Tor (%s)", torSocksURL)
 	if _, err := exec.LookPath("tor"); err != nil {
 		if err := installTorPackage(); err != nil {
 			return err
@@ -11843,6 +12281,8 @@ func startTor() error {
 			torMu.Lock()
 			torProc, torLog = cmd, logFile
 			torMu.Unlock()
+			torMarkReady(cmd.Process.Pid, false)
+			logInfo("tor", "Tor en línea · pid %d · %s", cmd.Process.Pid, torSocksURL)
 			return nil
 		}
 		select {
@@ -11866,7 +12306,7 @@ func installTorPackage() error {
 	if bin == "" {
 		return errors.New("tor no está instalado y no hay pkg para instalarlo")
 	}
-	fmt.Println("🧅 Instalando Tor (la primera vez tarda un poco)...")
+	logInfo("tor", "Instalando el paquete tor (la primera vez tarda un poco)")
 	ctx, cancel := context.WithTimeout(context.Background(), torInstallCap)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "install", "-y", "tor")
@@ -11895,17 +12335,28 @@ func useTor(client *whatsmeow.Client) error {
 	if err != nil {
 		return err
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		if tt, isTor := http.DefaultTransport.(*torTransport); isTor {
+			base, ok = tt.base.(*http.Transport)
+		}
+	}
+	if !ok {
+		return errors.New("no pude preparar el transporte HTTP para Tor")
+	}
+	tr := base.Clone()
 	tr.Proxy = func(r *http.Request) (*url.URL, error) {
-		switch {
-		case strings.HasSuffix(r.URL.Hostname(), "github.com"),
-			strings.HasSuffix(r.URL.Hostname(), "githubusercontent.com"):
+		if directHost(r.URL.Hostname()) {
 			return nil, nil
 		}
 		return proxyURL, nil
 	}
-	http.DefaultTransport = tr
+	http.DefaultTransport = &torTransport{base: tr}
 	torReady.Store(true)
+	torMu.Lock()
+	torState.whatsapp = true
+	torMu.Unlock()
+	logInfo("tor", "WhatsApp y descargas salen por %s · GitHub queda directo", torSocksURL)
 	return nil
 }
 
@@ -11917,7 +12368,9 @@ func stopTor() {
 	torMu.Unlock()
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
+		logInfo("tor", "Tor detenido (pid %d)", cmd.Process.Pid)
 	}
+	torMark("off", "")
 }
 
 // inTermux dice si el bot corre dentro de Termux.
