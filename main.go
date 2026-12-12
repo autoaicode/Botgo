@@ -102,7 +102,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.30.0"
+	botVersion = "1.31.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -12582,42 +12582,74 @@ func onionCheckState() onionCheckResult {
 	return onionCheck
 }
 
+// onionCheckBusy evita que dos pruebas de la página onion se solapen (la del
+// arranque y la del bucle de cada minuto), porque ambas usan el mismo Tor y
+// podrían dejar resultados contradictorios.
+var onionCheckBusy atomic.Bool
+
 // checkOnionPage abre la página onion a través del propio Tor del bot, igual
 // que un navegador, y cuenta si responde y cuánto tarda. Así el bot comprueba
-// solo que el .onion de verdad existe y sirve la página.
+// solo que el .onion de verdad existe y sirve la página. Reintenta una vez si
+// la primera prueba falla, porque la red onion puede tardar en establecer el
+// circuito de regreso a la propia página.
 func checkOnionPage(host string, wait time.Duration) onionCheckResult {
-	res := onionCheckResult{At: time.Now()}
 	host = strings.TrimPrefix(strings.TrimSpace(host), "http://")
 	if host == "" {
-		res.Msg = "todavía no hay dirección onion que probar"
-		return res
+		return onionCheckResult{At: time.Now(), Msg: "todavía no hay dirección onion que probar"}
 	}
+	// Si ya hay una prueba en curso, devolvemos el último resultado guardado
+	// en vez de lanzar otra que solaparía y podría sobrescribir.
+	if !onionCheckBusy.CompareAndSwap(false, true) {
+		return onionCheckState()
+	}
+	defer onionCheckBusy.Store(false)
+
+	// No tiene sentido probar el .onion si Tor todavía no terminó de arrancar:
+	// la prueba solo daría un timeout confuso. Se informa el estado real.
+	if torWanted() {
+		if pct, _ := torBootstrap(onionLogPath()); pct < 100 {
+			return onionCheckResult{At: time.Now(), Msg: fmt.Sprintf("Tor aún no está al 100%% (%d%%); el .onion abre al llegar al 100%%.", pct)}
+		}
+	}
+
 	proxyURL, err := url.Parse(torSocksURL)
 	if err != nil {
-		res.Msg = "no pude leer el proxy de Tor: " + err.Error()
-		return res
+		return onionCheckResult{At: time.Now(), Msg: "no pude leer el proxy de Tor: " + err.Error()}
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
-	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, Timeout: wait}
-	start := time.Now()
-	resp, err := client.Get("http://" + host + "/healthz")
-	if err != nil {
-		res.MS = time.Since(start).Milliseconds()
-		res.Msg = "la página no responde: " + clampText(err.Error(), 200)
-		return res
+
+	var last onionCheckResult
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(10 * time.Second)
+		}
+		res := onionCheckResult{At: time.Now()}
+		tr := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+		client := &http.Client{Transport: tr, Timeout: wait}
+		start := time.Now()
+		resp, err := client.Get("http://" + host + "/healthz")
+		tr.CloseIdleConnections()
+		if err != nil {
+			res.MS = time.Since(start).Milliseconds()
+			res.Msg = "la página no responde: " + clampText(err.Error(), 200)
+		} else {
+			defer resp.Body.Close()
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 120))
+			res.MS = time.Since(start).Milliseconds()
+			res.At = time.Now()
+			if resp.StatusCode != http.StatusOK {
+				res.Msg = fmt.Sprintf("la página responde %d en %d ms: %s", resp.StatusCode, res.MS, clampText(strings.TrimSpace(string(body)), 120))
+			} else {
+				res.OK = true
+				res.Msg = fmt.Sprintf("la página responde 200 (%q) en %d ms", strings.TrimSpace(string(body)), res.MS)
+			}
+		}
+		last = res
+		if res.OK {
+			break
+		}
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 120))
-	res.MS = time.Since(start).Milliseconds()
-	res.At = time.Now()
-	if resp.StatusCode != http.StatusOK {
-		res.Msg = fmt.Sprintf("la página responde %d en %d ms: %s", resp.StatusCode, res.MS, clampText(strings.TrimSpace(string(body)), 120))
-		return res
-	}
-	res.OK = true
-	res.Msg = fmt.Sprintf("la página responde 200 (%q) en %d ms", strings.TrimSpace(string(body)), res.MS)
-	return res
+	setOnionCheck(last)
+	return last
 }
 
 // startOnionWatch prueba la página onion cada minuto desde el propio bot y por
@@ -13024,7 +13056,7 @@ q('onion').textContent=s.onion||'sin dirección todavía';
 const chk=q('onChk'),chkMs=q('onMs'),chkAt=q('onAt'),chkErr=q('onErr');
 if(!s.onion_msg){chk.textContent='esperando la primera prueba';chk.className='status-connecting';chkMs.textContent='—';chkAt.textContent='—';chkErr.textContent='';}
 else{chk.textContent=s.onion_ok?'responde':'no responde';chk.className=s.onion_ok?'status-online':'status-offline';
-chkMs.textContent=s.onion_ok?('en '+s.onion_ms+' ms'):'—';
+chkMs.textContent=s.onion_ms?(s.onion_ms+' ms'):'—';
 chkAt.textContent=s.onion_age>=0?('hace '+dur(s.onion_age)):'—';
 chkErr.textContent=s.onion_ok?'':s.onion_msg;}
 q('local').textContent=s.local;q('started').textContent=s.started;
