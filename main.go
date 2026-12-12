@@ -102,7 +102,7 @@ import (
 
 const (
 	botName    = "GuraBot"
-	botVersion = "1.31.0"
+	botVersion = "1.32.0"
 	githubRepo = "autoaicode/Botgo"
 
 	// Actualizaciones: al arrancar se revisa la última release y luego cada
@@ -1277,10 +1277,10 @@ func hudTorPanel(width, inner int) string {
 	switch st.state {
 	case "starting":
 		title, color = "🧅 Tor · ⏳ arrancando", clrYellow
-		detail = "Abriendo el túnel en " + torSocksURL
+		detail = "Abriendo el túnel en " + torProxyURL()
 	case "ready":
 		title, color = "🧅 Tor · ✅ en línea", clrGreen
-		detail = torSocksURL + " · "
+		detail = torProxyURL() + " · "
 		switch {
 		case st.pid > 0:
 			detail += fmt.Sprintf("pid %d · ", st.pid)
@@ -2777,6 +2777,13 @@ func (c *msgCtx) cmdOnion() {
 			fmt.Fprintf(&sb, "🕒 Última prueba: hace %s (el panel la repite cada minuto)\n", time.Since(check.At).Round(time.Second))
 		}
 		sb.WriteString("\n")
+		if lines := onionDiagLines(); len(lines) > 0 {
+			sb.WriteString("🔎 Diagnóstico:\n")
+			for _, l := range lines {
+				fmt.Fprintf(&sb, "• %s\n", l)
+			}
+			sb.WriteString("\n")
+		}
 		if pct, last := torBootstrap(onionLogPath()); pct < 100 {
 			fmt.Fprintf(&sb, "⚠️ Tor va por el %d%% de arranque. El .onion abre al llegar al 100%%.\n", pct)
 			if last != "" {
@@ -12062,14 +12069,43 @@ func logErr(scope, format string, a ...any)  { logAt("ERROR", scope, format, a..
 // ─────────────────────────── Red onion (Tor) ───────────────────────────
 
 const (
-	// Proxy SOCKS5 local que abre Tor.
-	torSocksHost = "127.0.0.1:9050"
-	torSocksURL  = "socks5://127.0.0.1:9050"
 	// Lo que puede tardar Tor en abrir el puerto tras arrancar.
 	torBootWait = 90 * time.Second
 	// Tope para instalar el paquete tor con pkg.
 	torInstallCap = 15 * time.Minute
 )
+
+var (
+	// Proxy SOCKS5 del Tor del bot. Es variable porque, si otro Tor ocupa el
+	// 9050 (Orbot, por ejemplo), el bot arranca el suyo en otro puerto libre.
+	torSocksMu   sync.RWMutex
+	torSocksHost = "127.0.0.1:9050"
+	torSocksURL  = "socks5://127.0.0.1:9050"
+)
+
+// torSocksAddr devuelve dónde escucha el SOCKS5 de Tor (127.0.0.1:puerto).
+func torSocksAddr() string {
+	torSocksMu.RLock()
+	defer torSocksMu.RUnlock()
+	return torSocksHost
+}
+
+// torProxyURL devuelve el SOCKS5 de Tor como URL de proxy.
+func torProxyURL() string {
+	torSocksMu.RLock()
+	defer torSocksMu.RUnlock()
+	return torSocksURL
+}
+
+// setTorSocks cambia el puerto SOCKS de Tor, con candado para que el panel y
+// el bucle de pruebas lean siempre una dirección y una URL iguales.
+func setTorSocks(addr string) {
+	addr = strings.TrimSpace(addr)
+	torSocksMu.Lock()
+	torSocksHost = addr
+	torSocksURL = "socks5://" + addr
+	torSocksMu.Unlock()
+}
 
 var (
 	torMu    sync.Mutex
@@ -12271,12 +12307,47 @@ func torWanted() bool {
 	return inTermux()
 }
 
-func torPortOpen() bool {
-	conn, err := net.DialTimeout("tcp", torSocksHost, 2*time.Second)
+// portOpen dice si algo escucha ya en esa dirección local.
+func portOpen(addr string) bool {
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		return false
 	}
 	conn.Close()
+	return true
+}
+
+func torPortOpen() bool { return portOpen(torSocksAddr()) }
+
+// pickSocksPort busca el primer puerto SOCKS libre desde 9050. Solo el Tor que
+// arranca el bot publica el panel como servicio onion: si Orbot u otro Tor ya
+// tiene el 9050, el bot necesita un puerto propio.
+func pickSocksPort() (string, bool) {
+	for port := 9050; port <= 9059; port++ {
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		if !portOpen(addr) {
+			return addr, true
+		}
+	}
+	return "", false
+}
+
+// reuseExternalTor se queda con el Tor que ya está en el 9050 cuando el Tor
+// propio no arranca (por ejemplo, porque otro proceso tiene la carpeta de
+// datos cogida). Ese Tor no publica el panel, y se avisa.
+func reuseExternalTor(logPath string) bool {
+	if !portOpen("127.0.0.1:9050") {
+		return false
+	}
+	setTorSocks("127.0.0.1:9050")
+	if fi, err := os.Stat(logPath); err == nil {
+		torLogStart.Store(fi.Size())
+	}
+	torMarkReady(0, true)
+	logWarn("tor", "Reutilizo el Tor de 127.0.0.1:9050; ese Tor no publica el panel .onion")
+	if host := readOnionHost(onionDirPath(), 0); host != "" {
+		setOnionURL(host)
+	}
 	return true
 }
 
@@ -12291,19 +12362,25 @@ func startTor() error {
 }
 
 func startTorInner() error {
-	if torPortOpen() {
+	addr, free := pickSocksPort()
+	if !free {
+		setTorSocks("127.0.0.1:9050")
 		torMarkReady(0, true)
-		logInfo("tor", "Ya hay un Tor abierto en %s; lo reutilizo", torSocksHost)
+		logInfo("tor", "Ya hay un Tor abierto en %s; lo reutilizo", torSocksAddr())
 		if host := readOnionHost(onionDirPath(), 0); host != "" {
 			setOnionURL(host)
-			logInfo("web", "Ese Tor ya publica el panel en http://%s", host)
+			logWarn("web", "Ese Tor es externo: el .onion http://%s solo abre si ese Tor publica el panel; el bot no puede publicarlo ahí", host)
 		} else {
 			logWarn("web", "Tor externo: el .onion solo se publica con el Tor que arranca el bot")
 		}
 		return nil
 	}
+	if addr != "127.0.0.1:9050" {
+		logWarn("tor", "El 9050 ya lo usa otro Tor; arranco el mío en %s para poder publicar el panel", addr)
+	}
+	setTorSocks(addr)
 	torMark("starting", "")
-	logInfo("tor", "Arrancando Tor (%s)", torSocksURL)
+	logInfo("tor", "Arrancando Tor (%s)", torProxyURL())
 	if _, err := exec.LookPath("tor"); err != nil {
 		if err := installTorPackage(); err != nil {
 			return err
@@ -12319,14 +12396,21 @@ func startTorInner() error {
 	if err != nil {
 		return fmt.Errorf("no pude abrir el registro de Tor: %v", err)
 	}
+	// Lo que escribió un Tor anterior no cuenta: un 100% viejo hacía creer que
+	// el .onion ya abría cuando el Tor nuevo aún no había arrancado.
+	if fi, err := logFile.Stat(); err == nil {
+		torLogStart.Store(fi.Size())
+	} else {
+		torLogStart.Store(0)
+	}
 
 	// Además del SOCKS5, Tor publica el panel web como servicio onion.
 	onionDir := onionDirPath()
 	cmd := exec.Command("tor",
-		"--SocksPort", torSocksHost,
+		"--SocksPort", addr,
 		"--DataDirectory", dir,
 		"--HiddenServiceDir", onionDir,
-		"--HiddenServicePort", fmt.Sprintf("%d 127.0.0.1:%d", webOnionPort, webPort()),
+		"--HiddenServicePort", fmt.Sprintf("%d 127.0.0.1:%d", webOnionPort, activeWebPort()),
 		"--Log", "notice stdout",
 	)
 	cmd.Stdout = logFile
@@ -12341,25 +12425,31 @@ func startTorInner() error {
 
 	deadline := time.Now().Add(torBootWait)
 	for {
-		if torPortOpen() {
+		if portOpen(addr) {
 			torMu.Lock()
 			torProc, torLog = cmd, logFile
 			torMu.Unlock()
 			torMarkReady(cmd.Process.Pid, false)
-			logInfo("tor", "Tor en línea · pid %d · %s", cmd.Process.Pid, torSocksURL)
+			logInfo("tor", "Tor en línea · pid %d · %s", cmd.Process.Pid, torProxyURL())
 			go publishOnion(onionDir)
 			return nil
 		}
 		select {
 		case <-exited:
 			logFile.Close()
+			if reuseExternalTor(logPath) {
+				return nil
+			}
 			return fmt.Errorf("Tor se cerró al arrancar; revisa %s", logPath)
 		default:
 		}
 		if time.Now().After(deadline) {
 			_ = cmd.Process.Kill()
 			logFile.Close()
-			return errors.New("Tor no abrió el puerto 9050 a tiempo")
+			if reuseExternalTor(logPath) {
+				return nil
+			}
+			return fmt.Errorf("Tor no abrió el puerto %s a tiempo", addr)
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
@@ -12395,7 +12485,7 @@ func installTorPackage() error {
 func useTor(client *whatsmeow.Client) error {
 	// WhatsApp se queda directo: la conexión con sus servidores va sin Tor.
 	// Solo las descargas y las consultas HTTP del bot salen por la red onion.
-	proxyURL, err := url.Parse(torSocksURL)
+	proxyURL, err := url.Parse(torProxyURL())
 	if err != nil {
 		return err
 	}
@@ -12420,7 +12510,7 @@ func useTor(client *whatsmeow.Client) error {
 	torMu.Lock()
 	torState.whatsapp = false
 	torMu.Unlock()
-	logInfo("tor", "Descargas y consultas salen por %s · WhatsApp y GitHub quedan directos", torSocksURL)
+	logInfo("tor", "Descargas y consultas salen por %s · WhatsApp y GitHub quedan directos", torProxyURL())
 	return nil
 }
 
@@ -12455,8 +12545,13 @@ var (
 	onionHost      string
 	onionCheck     onionCheckResult
 	onionWatchOnce sync.Once
+	// webListenPort es el puerto donde de verdad escucha el panel. Si el
+	// preferido está ocupado, se busca otro y Tor publica ese mismo.
+	webListenPort atomic.Int64
+	webListenErr  atomic.Value
 )
 
+// webPort es el puerto preferido del panel (WEB_PORT o 8099).
 func webPort() int {
 	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("WEB_PORT"))); err == nil && n > 0 && n < 65536 {
 		return n
@@ -12464,7 +12559,32 @@ func webPort() int {
 	return webDefaultPort
 }
 
-func webLocalURL() string { return fmt.Sprintf("http://127.0.0.1:%d", webPort()) }
+// activeWebPort es el puerto real del panel: el que quedó libre al arrancar.
+func activeWebPort() int {
+	if p := webListenPort.Load(); p > 0 {
+		return int(p)
+	}
+	return webPort()
+}
+
+func webLocalURL() string { return fmt.Sprintf("http://127.0.0.1:%d", activeWebPort()) }
+
+// listenPanel abre el panel en 127.0.0.1. Si el puerto preferido está ocupado
+// (por ejemplo, por un bot viejo que no se cerró), prueba los siguientes hasta
+// encontrar uno libre: así el panel y el servicio onion usan el mismo puerto.
+func listenPanel() (net.Listener, error) {
+	var lastErr error
+	for i := 0; i <= 10; i++ {
+		port := webPort() + i
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err == nil {
+			webListenPort.Store(int64(port))
+			return ln, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
 
 func onionURL() string {
 	webURLMu.Lock()
@@ -12515,14 +12635,30 @@ func onionDirPath() string { return filepath.Join(torDirPath(), "onion") }
 // onionLogPath es el registro que escribe el Tor del bot.
 func onionLogPath() string { return filepath.Join(torDirPath(), "tor.log") }
 
-// torLogLastLines devuelve las últimas n líneas del registro de Tor.
-func torLogLastLines(n int) []string {
-	b, err := os.ReadFile(onionLogPath())
+// torLogStart marca desde qué byte se lee el registro del Tor actual. Lo que
+// escribió un Tor anterior no cuenta: un 100% viejo daba un .onion falso.
+var torLogStart atomic.Int64
+
+// torLogText devuelve el registro de Tor desde el byte `from` (0 = entero).
+func torLogText(path string, from int64) string {
+	b, err := os.ReadFile(path)
 	if err != nil {
+		return ""
+	}
+	if from > 0 && int64(len(b)) > from {
+		b = b[from:]
+	}
+	return string(b)
+}
+
+// torLogLastLines devuelve las últimas n líneas del registro de Tor actual.
+func torLogLastLines(n int) []string {
+	text := torLogText(onionLogPath(), torLogStart.Load())
+	if text == "" {
 		return nil
 	}
 	var out []string
-	for _, l := range strings.Split(string(b), "\n") {
+	for _, l := range strings.Split(text, "\n") {
 		if l = strings.TrimSpace(l); l != "" {
 			out = append(out, l)
 		}
@@ -12538,11 +12674,11 @@ var torBootstrapRe = regexp.MustCompile(`Bootstrapped (\d+)%`)
 // torBootstrap lee el registro de Tor y devuelve el último porcentaje de
 // arranque y el último aviso o error. Un .onion con menos del 100% no abre.
 func torBootstrap(logPath string) (int, string) {
-	b, err := os.ReadFile(logPath)
-	if err != nil {
+	text := torLogText(logPath, torLogStart.Load())
+	if text == "" {
 		return 0, ""
 	}
-	lineas := strings.Split(string(b), "\n")
+	lineas := strings.Split(text, "\n")
 	pct, last := 0, ""
 	for i := len(lineas) - 1; i >= 0 && i >= len(lineas)-400; i-- {
 		l := strings.TrimSpace(lineas[i])
@@ -12582,6 +12718,67 @@ func onionCheckState() onionCheckResult {
 	return onionCheck
 }
 
+// torHiddenServiceLines devuelve las últimas líneas del registro del Tor actual
+// que hablan del servicio onion: dicen si lo publicó o si dio un error.
+func torHiddenServiceLines(n int) []string {
+	text := torLogText(onionLogPath(), torLogStart.Load())
+	if text == "" {
+		return nil
+	}
+	var out []string
+	for _, l := range strings.Split(text, "\n") {
+		low := strings.ToLower(l)
+		if !strings.Contains(low, "hidden service") && !strings.Contains(low, "hidden_service") && !strings.Contains(low, "onion service") {
+			continue
+		}
+		if l = strings.TrimSpace(l); l != "" {
+			out = append(out, clampText(l, 140))
+		}
+	}
+	if len(out) > n {
+		out = out[len(out)-n:]
+	}
+	return out
+}
+
+// onionDiagLines revisa cada pieza que hace falta para que el .onion abra y
+// devuelve una lista corta. Así la tarjeta del panel dice cuál falla: el Tor,
+// el puerto del panel, el SOCKS, el hostname o el arranque de Tor.
+func onionDiagLines() []string {
+	var out []string
+	ts := torSnapshot()
+	owner := "Tor del bot"
+	if ts.external {
+		owner = "Tor externo (no publica el panel)"
+	}
+	out = append(out, fmt.Sprintf("%s · %s · %s", owner, ts.state, torSocksAddr()))
+
+	panelHost := strings.TrimPrefix(webLocalURL(), "http://")
+	if v := webListenErr.Load(); v != nil {
+		if msg, ok := v.(string); ok && msg != "" {
+			out = append(out, "Panel local con error: "+clampText(msg, 120))
+		} else {
+			out = append(out, "Panel local escuchando en "+webLocalURL())
+		}
+	} else if portOpen(panelHost) {
+		out = append(out, "Panel local escuchando en "+webLocalURL())
+	} else {
+		out = append(out, "El panel NO escucha en "+webLocalURL())
+	}
+	if !portOpen(torSocksAddr()) {
+		out = append(out, "El SOCKS de Tor está cerrado en "+torSocksAddr()+" (Tor no arrancó)")
+	}
+	hp := filepath.Join(onionDirPath(), "hostname")
+	if _, err := os.ReadFile(hp); err != nil {
+		out = append(out, "Tor no dejó "+hp+": el servicio onion no existe")
+	}
+	if pct, last := torBootstrap(onionLogPath()); pct > 0 && pct < 100 {
+		out = append(out, fmt.Sprintf("Tor va por el %d%%; el .onion abre al 100%% · %s", pct, clampText(last, 90)))
+	}
+	out = append(out, torHiddenServiceLines(2)...)
+	return out
+}
+
 // onionCheckBusy evita que dos pruebas de la página onion se solapen (la del
 // arranque y la del bucle de cada minuto), porque ambas usan el mismo Tor y
 // podrían dejar resultados contradictorios.
@@ -12612,7 +12809,7 @@ func checkOnionPage(host string, wait time.Duration) onionCheckResult {
 		}
 	}
 
-	proxyURL, err := url.Parse(torSocksURL)
+	proxyURL, err := url.Parse(torProxyURL())
 	if err != nil {
 		return onionCheckResult{At: time.Now(), Msg: "no pude leer el proxy de Tor: " + err.Error()}
 	}
@@ -12726,15 +12923,25 @@ func startStatusServer() {
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok"))
 	})
+	ln, err := listenPanel()
+	if err != nil {
+		webListenErr.Store(err.Error())
+		logErr("web", "No pude abrir el panel en %s: %v", webLocalURL(), err)
+		startOnionWatch()
+		return
+	}
+	if p := activeWebPort(); p != webPort() {
+		logWarn("web", "El puerto %d está ocupado; el panel usa el %d y Tor publica ese", webPort(), p)
+	}
 	srv := &http.Server{
-		Addr:              fmt.Sprintf("127.0.0.1:%d", webPort()),
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	webSrv = srv
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logErr("web", "No pude abrir el panel en %s: %v", webLocalURL(), err)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			webListenErr.Store(err.Error())
+			logErr("web", "El panel se cerró en %s: %v", webLocalURL(), err)
 		}
 	}()
 	logInfo("web", "Panel en vivo en %s", webLocalURL())
@@ -12852,6 +13059,7 @@ type webState struct {
 	OnionMS    int64         `json:"onion_ms"`
 	OnionMsg   string        `json:"onion_msg"`
 	OnionAge   int64         `json:"onion_age"`
+	OnionDiag  []string      `json:"onion_diag"`
 	Local      string        `json:"local"`
 }
 
@@ -12886,7 +13094,7 @@ func buildWebState() webState {
 		Cores:      runtime.NumCPU(),
 		TorState:   ts.state,
 		TorDetail:  ts.detail,
-		Socks:      torSocksURL,
+		Socks:      torProxyURL(),
 		TorPID:     ts.pid,
 		Req:        mv.reqs,
 		Fails:      mv.fails,
@@ -12900,6 +13108,7 @@ func buildWebState() webState {
 	}
 	chk := onionCheckState()
 	s.OnionOK, s.OnionMS, s.OnionMsg = chk.OK, chk.MS, chk.Msg
+	s.OnionDiag = onionDiagLines()
 	s.OnionAge = -1
 	if !chk.At.IsZero() {
 		s.OnionAge = int64(time.Since(chk.At).Seconds())
@@ -13009,6 +13218,7 @@ footer{color:var(--dim);font-size:11px;margin-top:14px;text-align:center}
 <div class="row"><span>Respuesta</span><span id="onMs">—</span></div>
 <div class="row"><span>Última prueba</span><span id="onAt">—</span></div>
 <div class="empty" id="onErr" style="margin-top:6px;word-break:break-word"></div>
+<div class="empty" id="onDiag" style="margin-top:6px;word-break:break-word"></div>
 <div class="row" style="margin-top:10px"><span>Local</span><span id="local">—</span></div>
 <div class="row"><span>Iniciado</span><span id="started">—</span></div>
 </div>
@@ -13059,6 +13269,7 @@ else{chk.textContent=s.onion_ok?'responde':'no responde';chk.className=s.onion_o
 chkMs.textContent=s.onion_ms?(s.onion_ms+' ms'):'—';
 chkAt.textContent=s.onion_age>=0?('hace '+dur(s.onion_age)):'—';
 chkErr.textContent=s.onion_ok?'':s.onion_msg;}
+const dg=q('onDiag');dg.textContent=(s.onion_diag&&s.onion_diag.length)?('🔎 '+s.onion_diag.join(' · ')):'';
 q('local').textContent=s.local;q('started').textContent=s.started;
 const hb=q('hits');
 if(!s.hits||!s.hits.length){hb.innerHTML='<tr><td colspan="4" class="empty">Todavía no hay consultas por Tor.</td></tr>';}
